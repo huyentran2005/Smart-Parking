@@ -1,0 +1,75 @@
+.parking-model {
+  border-radius: .9rem;
+  overflow: hidden;
+  border: 1px solid #274a40;
+  background: #142c27;
+  color: #f3faf5;
+}
+.parking-model .section-title { padding: 1rem 1.15rem 0; }
+.parking-model button { border-color: #729187; background: #203d35; }
+.parking-model button:hover { background: #2d4c42; }
+
+.parking-scene {
+  display: grid;
+  place-items: center;
+  height: clamp(230px, 32vw, 390px);
+  perspective: 1150px;
+  background: radial-gradient(ellipse at 50% 48%, #31554a 0%, #142c27 68%);
+}
+.parking-deck {
+  width: min(68%, 650px);
+  aspect-ratio: 2.15;
+  display: grid;
+  grid-template-rows: 8% 63% 25%;
+  gap: 2%;
+  padding: 2%;
+  background: #43534e;
+  border: 2px solid #75867b;
+  box-shadow: 0 7px #243830, 0 14px #1b2f27, 0 21px #13271f, 0 29px 32px #07170fb0;
+  transform: rotateX(51deg) rotateZ(-22deg) translateY(-3%);
+  transform-style: preserve-3d;
+  transition: transform .45s ease;
+}
+.top-view .parking-deck { transform: rotateX(0deg) rotateZ(0deg) scale(.93); }
+.parking-curb { background: repeating-linear-gradient(90deg, #a2ae9f 0 7%, #576c60 7% 14%); border-radius: 2px; }
+.model-slots { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1.6%; transform-style: preserve-3d; }
+.model-bay { position: relative; border: 2px solid #afbbb2; border-bottom: 0; background: #4c5752; transform-style: preserve-3d; }
+.model-bay[data-state="free"] { background: #315c4d; border-color: #a3d9b8; }
+.model-bay[data-state="occupied"] { background: #735247; border-color: #f4ae8b; }
+.model-bay[data-state="unknown"] { background: repeating-linear-gradient(135deg, #4b5954 0 10px, #56635e 10px 12px); }
+.bay-number { position: absolute; inset: auto 0 5%; text-align: center; font-weight: 750; font-size: clamp(.7rem, 2.4vw, 1.2rem); color: #fff; }
+.parking-lane {
+  position: relative;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  background: #2d3b36;
+  color: #ebeee4;
+  padding: 0 5%;
+  font-size: clamp(.65rem, 1.6vw, .9rem);
+}
+.parking-lane::before { content: ""; position: absolute; inset: 50% 27% auto 25%; border-top: 2px dashed #d7d5a5; }
+.lane-arrow { font-size: clamp(1rem, 3vw, 2rem); }
+
+.model-car { position: absolute; left: 26%; top: 10%; width: 48%; height: 64%; transform-style: preserve-3d; }
+.model-car i { position: absolute; display: block; }
+.car-base { inset: 0; border-radius: .35rem; background: #f2a185; box-shadow: 0 4px 7px #1119; transform: translateZ(9px); }
+.car-left, .car-right { inset: 0 auto 0 0; width: 9px; background: #a75440; transform: rotateY(-90deg); transform-origin: left center; }
+.car-right { inset: 0 0 0 auto; transform: rotateY(90deg); transform-origin: right center; background: #bc6650; }
+.car-front, .car-rear { inset: 0 0 auto; height: 9px; background: #963f32; transform: rotateX(90deg); transform-origin: top center; }
+.car-rear { inset: auto 0 0; transform: rotateX(-90deg); transform-origin: bottom center; }
+.car-roof { inset: 20% 12%; border-radius: 19%; background: linear-gradient(#263f3b 0 20%, #ffd1b9 20% 79%, #263f3b 79% 100%); transform: translateZ(15px); }
+
+.model-legend { display: flex; flex-wrap: wrap; gap: .4rem 1.2rem; padding: 0 1.15rem 1rem; color: #e1eee7; font-size: .85rem; }
+.model-legend span { display: flex; gap: .4rem; align-items: center; }
+.model-legend span::before { content: ""; height: .6rem; width: .6rem; border-radius: .15rem; background: #a7b0a9; }
+.model-legend [data-state="free"]::before { background: #a3d9b8; }
+.model-legend [data-state="occupied"]::before { background: #f4ae8b; }
+
+@media (max-width: 640px) {
+  .parking-deck { width: 76%; }
+  .parking-scene { height: clamp(170px, 52vw, 255px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .parking-deck { transition: none; }
+}
