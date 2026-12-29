@@ -1,0 +1,6 @@
+fastapi==0.115.12
+uvicorn==0.34.2
+psycopg[binary,pool]==3.2.9
+paho-mqtt==2.1.0
+minio==7.2.15
+Pillow==11.2.1
