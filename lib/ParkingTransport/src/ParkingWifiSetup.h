@@ -1,0 +1,181 @@
+#pragma once
+
+#include <Arduino.h>
+#include <ArduinoJson.h>
+#include <DNSServer.h>
+#include <Preferences.h>
+#include <WebServer.h>
+#include <WiFi.h>
+#include <esp_system.h>
+
+// Polled from the main loop so provisioning never waits for a connection.
+class ParkingWifiSetup {
+public:
+  void begin(const char* device) {
+    apName = String("Parking-") + device;
+    WiFi.persistent(false);
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    Preferences prefs;
+    if (prefs.begin("parking-wifi", true)) {
+      StaticJsonDocument<512> saved;
+      if (!deserializeJson(saved, prefs.getString("network", ""))) {
+        ssid = saved["ssid"] | "";
+        password = saved["password"] | "";
+      }
+      prefs.end();
+    }
+    disconnectedAt = millis();
+    if (ssid.isEmpty()) open();
+    else WiFi.begin(ssid.c_str(), password.c_str());
+  }
+
+  void open() {
+    if (active) {
+      Serial.printf("[WiFi setup] AP=%s password=%s URL=http://192.168.4.1\n",
+                    apName.c_str(), apPassword.c_str());
+      return;
+    }
+    char generated[9];
+    snprintf(generated, sizeof(generated), "%08lX", static_cast<unsigned long>(esp_random()));
+    apPassword = generated;
+    token = String(esp_random(), HEX) + String(esp_random(), HEX);
+    WiFi.mode(WIFI_AP_STA);
+    if (!WiFi.softAP(apName.c_str(), apPassword.c_str())) {
+      Serial.println("[WiFi setup] Could not start access point");
+      return;
+    }
+    active = true;
+    dns.start(53, "*", WiFi.softAPIP());
+    if (!routesReady) {
+      server.on("/", HTTP_GET, [this]() { page(); });
+      server.on("/save", HTTP_POST, [this]() { save(); });
+      server.onNotFound([this]() { page(); });
+      routesReady = true;
+    }
+    server.begin();
+    Serial.printf("[WiFi setup] AP=%s password=%s URL=http://192.168.4.1\n",
+                  apName.c_str(), apPassword.c_str());
+  }
+
+  void poll(bool allowSetup) {
+    if (active) {
+      dns.processNextRequest();
+      server.handleClient();
+    }
+    if (connectPending && millis() - submittedAt >= 500) {
+      connectPending = false;
+      testing = true;
+      disconnectedAt = millis();
+      WiFi.disconnect();
+      WiFi.begin(candidateSsid.c_str(), candidatePassword.c_str());
+    }
+    if (WiFi.status() == WL_CONNECTED && !connectPending) {
+      disconnectedAt = millis();
+      if (testing) {
+        Preferences prefs;
+        if (prefs.begin("parking-wifi", false)) {
+          StaticJsonDocument<512> saved;
+          saved["ssid"] = candidateSsid;
+          saved["password"] = candidatePassword;
+          String encoded;
+          serializeJson(saved, encoded);
+          const bool ssidSaved = prefs.putString("network", encoded) > 0;
+          prefs.end();
+          if (!ssidSaved) {
+            status = "Khong luu duoc cau hinh. Hay thu lai.";
+            saveFailed = true;
+            testing = false;
+            return;
+          }
+        } else {
+          status = "Khong mo duoc bo nho cau hinh. Hay thu lai.";
+          saveFailed = true;
+          testing = false;
+          return;
+        }
+        ssid = candidateSsid;
+        password = candidatePassword;
+        candidatePassword = "";
+        testing = false;
+        Serial.println("[WiFi setup] Connected; configuration saved");
+        close();
+      }
+    } else if (testing && millis() - disconnectedAt >= 30000) {
+      testing = false;
+      candidatePassword = "";
+      status = "Ket noi that bai. Kiem tra ten Wi-Fi 2.4 GHz va mat khau.";
+      saveFailed = true;
+    } else if (!active && allowSetup && millis() - disconnectedAt >= 30000) {
+      open();
+    }
+  }
+
+  bool isActive() const { return active; }
+  String name() const { return apName; }
+  String key() const { return apPassword; }
+
+private:
+  WebServer server{80};
+  DNSServer dns;
+  String ssid, password, candidateSsid, candidatePassword;
+  String apName, apPassword, token, status;
+  bool active = false, routesReady = false, testing = false, connectPending = false;
+  bool saveFailed = false;
+  unsigned long disconnectedAt = 0, submittedAt = 0;
+
+  void close() {
+    if (!active) return;
+    server.stop();
+    dns.stop();
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_STA);
+    active = false;
+    status = "";
+    saveFailed = false;
+  }
+
+  bool fromAccessPoint() {
+    return active && server.client().localIP() == WiFi.softAPIP();
+  }
+
+  void page() {
+    if (!fromAccessPoint()) { server.send(403, "text/plain", "Connect to setup Wi-Fi"); return; }
+    server.sendHeader("Cache-Control", "no-store");
+    String html = F("<!doctype html><html lang='vi'><meta charset='utf-8'>"
+      "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+      "<title>Cau hinh Wi-Fi</title><style>body{font:18px sans-serif;max-width:420px;"
+      "margin:40px auto;padding:20px}input,button{box-sizing:border-box;width:100%;"
+      "padding:12px;margin:8px 0}button{background:#176947;color:white;border:0}</style>"
+      "<h1>Smart Parking</h1><p>Ket noi mang Wi-Fi 2.4 GHz cung mang voi may chu.</p>");
+    html += "<p>" + status + "</p>";
+    html += F("<form method='post' action='/save'><label>Ten Wi-Fi (SSID)</label>"
+      "<input name='ssid' maxlength='32' required autocomplete='off'>"
+      "<label>Mat khau Wi-Fi</label><input name='password' type='password' maxlength='64' "
+      "autocomplete='new-password'><input type='hidden' name='token' value='");
+    html += token;
+    html += F("'><button>Ket noi va luu</button></form><p>Sau khi ket noi thanh cong, "
+      "Wi-Fi cau hinh se tat. Neu that bai, mo lai trang nay de thu lai.</p></html>");
+    server.send(200, "text/html; charset=utf-8", html);
+  }
+
+  void save() {
+    if (!fromAccessPoint() || server.arg("token") != token) {
+      server.send(403, "text/plain", "Invalid setup request"); return;
+    }
+    const String nextSsid = server.arg("ssid");
+    const String nextPassword = server.arg("password");
+    if (nextSsid.isEmpty() || nextSsid.length() > 32 || nextPassword.length() > 64 ||
+        (!nextPassword.isEmpty() && nextPassword.length() < 8)) {
+      server.send(400, "text/plain", "SSID 1-32 bytes; password empty or 8-64 bytes"); return;
+    }
+    if (connectPending || testing) { server.send(409, "text/plain", "Connection in progress"); return; }
+    candidateSsid = nextSsid;
+    candidatePassword = nextPassword;
+    submittedAt = millis();
+    connectPending = true;
+    saveFailed = false;
+    status = "Dang ket noi. Hay cho toi da 30 giay.";
+    page();
+  }
+};
