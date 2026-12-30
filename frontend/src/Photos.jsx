@@ -5,6 +5,11 @@ import GateControl from './GateControl.jsx'
 
 const captureStatuses = { pending: 'Đang chờ ảnh', accepted: 'Đã xác nhận', needs_review: 'Cần duyệt', failed: 'Chụp lỗi' }
 const formatVnd = new Intl.NumberFormat('vi-VN', { style: 'currency', currency: 'VND' })
+const formatOcr = new Intl.NumberFormat('vi-VN', { style: 'percent', maximumFractionDigits: 1 })
+
+function plateKey(value) {
+  return (value ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '')
+}
 
 function Metadata({ items }) {
   return <dl className="capture-metadata">
@@ -73,7 +78,12 @@ function CaptureImage({ token, capture, direction }) {
   return <img src={imageUrl} alt={`Ảnh biển số lúc xe ${direction}`} />
 }
 
-function CaptureCard({ token, capture, direction, mutate, busy }) {
+function CaptureCard({ token, capture, direction, entryPlate, mutate, busy }) {
+  const prediction = plateKey(capture.ocr_plate)
+  const reference = plateKey(entryPlate)
+  const matches = prediction && reference ? prediction === reference : null
+  const score = capture.ocr_confidence
+
   function review(event) {
     event.preventDefault()
     const licensePlate = new FormData(event.currentTarget).get('license_plate').trim()
@@ -81,33 +91,54 @@ function CaptureCard({ token, capture, direction, mutate, busy }) {
   }
 
   return <article className="capture-item">
-    {capture.object_key && <CaptureImage token={token} capture={capture} direction={direction} />}
-    <Metadata items={[
-      ['Giờ chụp', formatTime(capture.captured_at)], ['Biển số từ ảnh', capture.confirmed_plate || capture.ocr_plate],
-      ['Camera', capture.camera_id], ['Trạng thái ảnh', captureStatuses[capture.status] || capture.status],
-    ]} />
-    {capture.status === 'needs_review' && <form className="actions" onSubmit={review}>
-      <input name="license_plate" aria-label="Biển số xác nhận" defaultValue={capture.ocr_plate || ''} required />
-      <button disabled={busy}>Xác nhận biển</button>
-    </form>}
+    {capture.object_key && <div className="capture-image">
+      <CaptureImage token={token} capture={capture} direction={direction} />
+    </div>}
+    <div className="capture-body">
+      <div className="capture-topline">
+        <time dateTime={capture.captured_at || undefined}>{formatTime(capture.captured_at)}</time>
+        <span className="capture-status" data-status={capture.status}>{captureStatuses[capture.status] || capture.status}</span>
+      </div>
+      <dl className="capture-reading">
+        <div>
+          <dt>Biển OCR dự đoán</dt>
+          <dd className="capture-plate">{capture.ocr_plate || (capture.object_key ? 'Không đọc được' : '—')}</dd>
+        </div>
+        <div className="capture-confidence">
+          <dt>Điểm tin cậy OCR</dt>
+          <dd>{score == null ? '—' : formatOcr.format(score)}</dd>
+          {score != null && <meter aria-label="Điểm tin cậy OCR" min={0} max={1} value={score} />}
+        </div>
+      </dl>
+      <Metadata items={[
+        ['Biển đã xác nhận', capture.confirmed_plate],
+        ...(matches == null ? [] : [['So với biển vào', <span className="capture-match" data-match={matches}>
+          {matches ? 'Khớp biển vào' : 'Khác biển vào'}
+        </span>]]),
+      ]} />
+      {capture.status === 'needs_review' && <form className="actions capture-review" onSubmit={review}>
+        <input name="license_plate" aria-label="Biển số xác nhận" defaultValue={capture.ocr_plate || ''} required />
+        <button disabled={busy}>Xác nhận biển</button>
+      </form>}
+    </div>
   </article>
 }
 
 function CaptureColumn({ side, token, session, captures, mutate, busy }) {
   const entry = side === 'entry'
   const direction = entry ? 'vào' : 'ra'
+  const sideCaptures = captures.filter(capture => capture.direction === side)
+  const passageTime = entry ? session?.entered_at : session?.exited_at
   return <section className="panel capture-column" aria-labelledby={`${side}-title`}>
-    <h2 id={`${side}-title`}><span className="capture-direction" aria-hidden="true">{entry ? '↳' : '↗'}</span> Xe {direction}</h2>
-    <div id={`${side}-captures`}>
-      {session ? <>
-        <Metadata items={[
-          ['UID thẻ', session.card_uid], ['Biển số đã ghi nhận', session.license_plate], ['Ô đỗ', session.slot_code],
-          [entry ? 'Giờ vào' : 'Giờ ra', formatTime(entry ? session.entered_at : session.exited_at)],
-        ]} />
-        {captures.filter(capture => capture.direction === side).map(capture => <CaptureCard key={capture.id}
-          token={token} capture={capture} direction={direction} mutate={mutate} busy={busy} />)}
-        {!captures.some(capture => capture.direction === side) && <div className="photo-empty">Chưa có ảnh xe {direction}</div>}
-      </> : <p>Chưa có lượt gửi xe.</p>}
+    <header className="capture-heading">
+      <span className="capture-direction" data-side={side} aria-hidden="true">{entry ? '↳' : '↗'}</span>
+      <h2 id={`${side}-title`}>Xe {direction}</h2>
+      {passageTime && <time dateTime={passageTime}>{formatTime(passageTime)}</time>}
+    </header>
+    <div className="capture-list" id={`${side}-captures`}>
+      {sideCaptures.map(capture => <CaptureCard key={capture.id} token={token} capture={capture}
+        direction={direction} entryPlate={entry ? null : session?.license_plate} mutate={mutate} busy={busy} />)}
+      {!sideCaptures.length && <div className="photo-empty">Chưa có ảnh xe {direction}</div>}
     </div>
   </section>
 }
@@ -178,6 +209,7 @@ export default function Photos({ token, selected, onSelect, live, slots }) {
       </div>
       <p id="detail-status" className="muted">{[sessionStatuses[session.status], session.card_uid, session.order_code,
         paymentStatuses[session.payment_status]].filter(Boolean).join(' · ')}</p>
+      <Metadata items={[[ 'Biển số lúc vào', session.license_plate ], ['Ô đỗ', session.slot_code]]} />
       {session.payment_confirmed_by && <Metadata items={[
         ['Người xác nhận thanh toán', session.payment_confirmed_by],
         ['Giờ xác nhận', formatTime(session.payment_paid_at)],
