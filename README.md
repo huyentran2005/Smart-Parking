@@ -5,12 +5,10 @@
 ### Cấu hình Wi-Fi bằng điện thoại
 
 ESP32-CAM được nạp bằng project `firmware/camera` (COM6). Camera có trang
-xem ảnh tại `http://<IP-camera>:8081`, tài khoản `camera`; mật khẩu ngẫu nhiên
-được in trên Serial 115200 mỗi lần khởi động. Gửi `w` để xem lại thông tin
-và mở cấu hình Wi-Fi. Trước khi vào mạng LAN, có thể dùng
-`http://192.168.4.1:8081` khi đang nối AP `Parking-cam-01`. Mật khẩu AP và
-mật khẩu xem ảnh là hai mã riêng. Trang hỗ trợ chụp một ảnh hoặc cập nhật
-ảnh mỗi giây; yêu cầu chụp của lượt gửi xe được ưu tiên hơn xem thử.
+xem ảnh tại `http://<IP-camera>:8081`. Gửi `w` qua Serial 115200 để mở cấu hình Wi-Fi
+và xem lại địa chỉ. Khi đang nối AP `Parking-cam-01`, mở `http://192.168.4.1:8081`.
+Nhập mật khẩu AP để vào Wi-Fi. Trang xem ảnh mở trực tiếp và hỗ trợ chụp một ảnh
+hoặc cập nhật ảnh mỗi giây; yêu cầu chụp của lượt gửi xe được ưu tiên hơn xem thử.
 
 Wi-Fi được cấu hình qua portal và lưu trong NVS; các macro Wi-Fi cũ trong
 file secrets không còn được dùng để kết nối. Lần đầu khởi động, ESP32 phát
@@ -74,7 +72,7 @@ Kiểm tra nghiệp vụ âm thanh: `python -m unittest discover -s test -p "tes
 
 Giữ `CAMERA_ENABLED=false` khi thử luồng gửi xe. Đăng ký thẻ, xác nhận bãi còn chỗ, quẹt thẻ vào, cho xe qua barie, rồi quẹt lại để lấy QR. Sau khi nhân viên xác nhận đã nhận tiền trên web, cho xe qua barie ra và kiểm tra lượt đã đóng. Có thể nhập biển số và gán ô từ trang quản lý.
 
-Thử camera riêng bằng trang xem ảnh tại `http://<IP-camera>:8081`. Lấy mật khẩu xem ảnh từ Serial 115200, rồi chọn **Chụp một ảnh** để kiểm tra ảnh và góc lắp.
+Thử camera riêng bằng trang xem ảnh tại `http://<IP-camera>:8081`. Chọn **Chụp một ảnh** để kiểm tra ảnh và góc lắp.
 
 ### Phát triển giao diện với Vite
 

@@ -27,7 +27,6 @@ static unsigned long lastAttempt = 0;
 static bool cameraReady = false;
 static bool transportReady = false;
 static WebServer preview{8081};
-static String previewPassword;
 static String announcedAddress;
 
 static camera_fb_t* freshFrame() {
@@ -36,18 +35,8 @@ static camera_fb_t* freshFrame() {
   return esp_camera_fb_get();
 }
 
-static bool authorizePreview() {
-  if (preview.authenticate("camera", previewPassword.c_str())) return true;
-  preview.requestAuthentication();
-  return false;
-}
-
 static void initializePreview() {
-  char key[9];
-  snprintf(key, sizeof(key), "%08lX", static_cast<unsigned long>(esp_random()));
-  previewPassword = key;
   preview.on("/", HTTP_GET, []() {
-    if (!authorizePreview()) return;
     preview.sendHeader("Cache-Control", "no-store");
     preview.send(200, "text/html; charset=utf-8", R"HTML(<!doctype html>
 <html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -59,7 +48,6 @@ static void initializePreview() {
 async function refresh(){if(busy)return;busy=true;try{const r=await fetch('/snapshot?t='+Date.now(),{cache:'no-store'});if(!r.ok)throw Error(await r.text());const url=URL.createObjectURL(await r.blob());const old=img.src;img.src=url;if(old.startsWith('blob:'))URL.revokeObjectURL(old);status.textContent='Da nhan anh '+new Date().toLocaleTimeString();}catch(e){status.textContent=e.message;}finally{busy=false;if(running)setTimeout(refresh,1000);}}refresh();</script></html>)HTML");
   });
   preview.on("/snapshot", HTTP_GET, []() {
-    if (!authorizePreview()) return;
     if (!cameraReady) { preview.send(503, "text/plain", "Camera initialization failed; check Serial"); return; }
     if (!captureId.isEmpty()) { preview.send(503, "text/plain", "Camera busy capturing for parking session"); return; }
     camera_fb_t* frame = freshFrame();
@@ -74,7 +62,6 @@ async function refresh(){if(busy)return;busy=true;try{const r=await fetch('/snap
     esp_camera_fb_return(frame);
   });
   preview.begin();
-  Serial.printf("[Preview] Port=8081 user=camera password=%s\n", previewPassword.c_str());
 }
 
 static bool initializeCamera() {
@@ -199,7 +186,10 @@ void loop() {
   preview.handleClient();
   if (Serial.available() && Serial.read() == 'w') {
     if (captureId.isEmpty()) transport.openWifiSetup();
-    Serial.printf("[Preview] user=camera password=%s\n", previewPassword.c_str());
+    if (transport.setupActive()) Serial.println("[Preview] AP: http://192.168.4.1:8081");
+    if (WiFi.status() == WL_CONNECTED) {
+      Serial.printf("[Preview] Open http://%s:8081\n", WiFi.localIP().toString().c_str());
+    }
   }
   const String address = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : "";
   if (!address.isEmpty() && address != announcedAddress) {
