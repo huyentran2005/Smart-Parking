@@ -1,10 +1,10 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
-#include <HTTPClient.h>
 #include <ParkingTransport.h>
 #include <esp_camera.h>
 #include <WebServer.h>
 #include <esp_system.h>
+#include <mbedtls/md.h>
 
 #if __has_include("camera_secrets.h")
 #include "camera_secrets.h"
@@ -12,7 +12,14 @@
 #include "camera_secrets.example.h"
 #endif
 
-static ParkingTransport transport;
+static constexpr size_t imageChunkSize = 8192;
+static constexpr size_t imageHeaderSize = 52;
+static constexpr size_t signatureSize = 32;
+static constexpr size_t maximumImageSize = 2000000;
+static uint8_t imagePacket[imageHeaderSize + imageChunkSize + signatureSize];
+static ParkingTransport transport(sizeof(imagePacket) + 192);
+static camera_fb_t* uploadImage = nullptr;
+static size_t uploadedBytes = 0;
 static String captureId;
 static String lastCaptureId;
 static int64_t captureExpiry = 0;
@@ -114,35 +121,60 @@ static void receive(String& topic, String& payload) {
     if (!isxdigit(id[index]) && id[index] != '-') return;
   }
   captureId = id;
-  captureExpiry = expiry;
+  captureExpiry = time(nullptr) + 120;
 }
 
-static bool uploadFrame() {
-  camera_fb_t* frame = freshFrame();
-  if (!frame) return false;
-  HTTPClient http;
-  WiFiClient plain;
-  WiFiClientSecure secure;
-  const String url = String(CAMERA_API_URL) + "/api/v1/captures/" + captureId + "/image";
-  bool begun = false;
-  if (url.startsWith("https://") && CAMERA_API_CA[0]) {
-    secure.setCACert(CAMERA_API_CA);
-    begun = http.begin(secure, url);
-  } else if (url.startsWith("http://")) {
-    begun = http.begin(plain, url);
+static void finishUpload() {
+  if (uploadImage) {
+    esp_camera_fb_return(uploadImage);
+    uploadImage = nullptr;
   }
-  int status = -1;
-  if (begun) {
-    http.setConnectTimeout(3000);
-    http.setTimeout(15000);
-    http.addHeader("Content-Type", "image/jpeg");
-    http.addHeader("Authorization", String("Bearer ") + CAMERA_API_TOKEN);
-    status = http.PUT(frame->buf, frame->len);
-    http.end();
+  uploadedBytes = 0;
+  captureId = "";
+}
+
+static void writeUint32(uint8_t* field, uint32_t value) {
+  for (int index = 3; index >= 0; --index) {
+    field[index] = value & 0xff;
+    value >>= 8;
   }
-  esp_camera_fb_return(frame);
-  Serial.printf("[Camera] Upload status: %d\n", status);
-  return status >= 200 && status < 300;
+}
+
+static void uploadChunk() {
+  if (!uploadImage) {
+    uploadImage = freshFrame();
+    if (!uploadImage) {
+      lastAttempt = millis();
+      return;
+    }
+    if (!uploadImage->len || uploadImage->len > maximumImageSize) {
+      Serial.println("[Camera] JPEG size is outside the supported range");
+      lastCaptureId = captureId;
+      finishUpload();
+      return;
+    }
+    // UUID, random transfer ID, image size and chunk index precede the JPEG bytes.
+    memcpy(imagePacket, captureId.c_str(), 36);
+    esp_fill_random(imagePacket + 36, 8);
+    writeUint32(imagePacket + 44, uploadImage->len);
+  }
+  const size_t length = min(imageChunkSize, uploadImage->len - uploadedBytes);
+  writeUint32(imagePacket + 48, uploadedBytes / imageChunkSize);
+  memcpy(imagePacket + imageHeaderSize, uploadImage->buf + uploadedBytes, length);
+  const size_t signedLength = imageHeaderSize + length;
+  const auto* secret = reinterpret_cast<const uint8_t*>(CAMERA_API_TOKEN);
+  if (mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), secret, strlen(CAMERA_API_TOKEN),
+                     imagePacket, signedLength, imagePacket + signedLength) != 0 ||
+      !transport.send("image-chunk", imagePacket, signedLength + signatureSize)) {
+    lastAttempt = millis();
+    return;
+  }
+  uploadedBytes += length;
+  if (uploadedBytes == uploadImage->len) {
+    Serial.printf("[Camera] Published %u JPEG bytes via MQTT\n", static_cast<unsigned int>(uploadedBytes));
+    lastCaptureId = captureId;
+    finishUpload();
+  }
 }
 
 void setup() {
@@ -174,16 +206,10 @@ void loop() {
     announcedAddress = address;
     Serial.printf("[Preview] Open http://%s:8081\n", address.c_str());
   }
-  if (cameraReady) {
-    if (!captureId.isEmpty() && millis() - lastAttempt >= 800) {
-      lastAttempt = millis();
-      if (time(nullptr) >= captureExpiry) {
-        captureId = "";
-      } else if (uploadFrame()) {
-        lastCaptureId = captureId;
-        captureId = "";
-      }
-    }
+  if (!captureId.isEmpty() && time(nullptr) >= captureExpiry) {
+    finishUpload();
+  } else if (cameraReady && !captureId.isEmpty() && transport.connected() && millis() - lastAttempt >= 800) {
+    uploadChunk();
   }
   delay(10);
 }

@@ -5,7 +5,7 @@ from time import time
 
 import paho.mqtt.client as mqtt
 
-from . import config, workflow
+from . import camera_upload, config, workflow
 from .db import transaction
 
 log = logging.getLogger(__name__)
@@ -16,6 +16,7 @@ class MqttBridge:
         self.client = None
         self.stop_requested = Event()
         self.thread = None
+        self.image_thread = None
 
     def start(self):
         if not config.MQTT_HOST:
@@ -33,6 +34,9 @@ class MqttBridge:
         self.stop_requested.clear()
         self.thread = Thread(target=self.send_commands, daemon=True)
         self.thread.start()
+        if config.CAMERA_ENABLED and config.CAMERA_TOKEN:
+            self.image_thread = Thread(target=camera_upload.process_uploads, args=(self.stop_requested,), daemon=True)
+            self.image_thread.start()
 
     def stop(self):
         self.stop_requested.set()
@@ -41,6 +45,8 @@ class MqttBridge:
         if self.client:
             self.client.disconnect()
             self.client.loop_stop()
+        if self.image_thread:
+            self.image_thread.join(timeout=15)
 
     @staticmethod
     def on_connect(client, userdata, flags, reason_code, properties):
@@ -48,6 +54,8 @@ class MqttBridge:
             log.error('MQTT connection rejected: %s', reason_code)
         else:
             client.subscribe(f'smart-parking/{config.GATE_DEVICE_ID}/events/+', qos=1)
+            if config.CAMERA_ENABLED and config.CAMERA_TOKEN:
+                client.subscribe(f'smart-parking/{config.CAMERA_ID}/events/image-chunk', qos=1)
 
     def on_message(self, client, userdata, message):
         while not self.stop_requested.is_set():
@@ -65,8 +73,13 @@ class MqttBridge:
 
     @staticmethod
     def save_event(message):
-        _, device, _, event = message.topic.split('/')
-        if message.retain or device != config.GATE_DEVICE_ID or len(message.payload) > 4096:
+        root, device, channel, event = message.topic.split('/')
+        if message.retain or root != 'smart-parking' or channel != 'events':
+            raise ValueError('Unexpected MQTT envelope')
+        if device == config.CAMERA_ID and event == 'image-chunk' and config.CAMERA_ENABLED:
+            camera_upload.save_chunk(message.payload)
+            return
+        if device != config.GATE_DEVICE_ID or len(message.payload) > 4096:
             raise ValueError('Unexpected MQTT envelope')
         data = json.loads(message.payload)
         event_id = data['event_id']

@@ -9,6 +9,8 @@
 
 class ParkingTransport {
 public:
+  explicit ParkingTransport(int writeBufferSize = 1024) : mqtt(1024, writeBufferSize) {}
+
   void begin(const char* ssid, const char* wifiPassword, const char* host, int port,
              const char* username, const char* password, const char* ca,
              const char* device, MQTTClientCallbackSimple callback) {
@@ -64,6 +66,12 @@ public:
     return mqtt.connected() && mqtt.publish(base + "/events/" + event, payload, false, 1);
   }
 
+  bool send(const char* event, const uint8_t* payload, size_t length) {
+    const String topic = base + "/events/" + event;
+    return mqtt.connected() && mqtt.publish(topic.c_str(), reinterpret_cast<const char*>(payload), length, false, 1);
+  }
+
+  bool connected() { return mqtt.connected(); }
   static bool clockReady() { return time(nullptr) > 1700000000; }
   uint32_t generation() const { return connectionGeneration; }
   bool setupActive() const { return wifiSetup.isActive(); }
@@ -75,7 +83,7 @@ private:
   ParkingWifiSetup wifiSetup;
   WiFiClient plainClient;
   WiFiClientSecure secureClient;
-  MQTTClient mqtt{1024};
+  MQTTClient mqtt;
   String base;
   const char* deviceId = nullptr;
   const char* user = nullptr;

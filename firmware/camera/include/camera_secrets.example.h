@@ -10,7 +10,5 @@ static constexpr char CAMERA_MQTT_CA[] = R"PEM(-----BEGIN CERTIFICATE-----
 REPLACE_WITH_TRUSTED_CA
 -----END CERTIFICATE-----)PEM";
 #define CAMERA_DEVICE_ID "cam-01"
-#define CAMERA_API_URL "http://192.168.1.10:8000"
+// Use the same value as CAMERA_TOKEN in the backend.
 #define CAMERA_API_TOKEN ""
-// Required when CAMERA_API_URL uses HTTPS.
-#define CAMERA_API_CA ""
