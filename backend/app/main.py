@@ -13,6 +13,10 @@ bridge = MqttBridge()
 
 @asynccontextmanager
 async def lifespan(app):
+    if config.CAMERA_ENABLED:
+        from .plate_onnx import load_models
+
+        load_models()
     pool.open(wait=True)
     try:
         migrate()

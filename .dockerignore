@@ -4,6 +4,9 @@
 !backend/requirements.txt
 !backend/app/
 !backend/app/**
+!backend/models/
+!backend/models/README.md
+!backend/models/*.onnx
 !database/
 !database/*.sql
 !frontend/

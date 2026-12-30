@@ -1,11 +1,9 @@
-import csv
 import re
-import subprocess
-from io import BytesIO, StringIO
+from io import BytesIO
 
 from minio import Minio
 from minio.error import S3Error
-from PIL import Image, ImageOps
+from PIL import Image
 
 from . import config
 
@@ -42,25 +40,8 @@ def recognize_plate(data):
         if image.format != 'JPEG' or image.width * image.height > 5_000_000:
             raise ValueError('Expected a JPEG image up to 5 megapixels')
         image.load()
-        gray = ImageOps.autocontrast(ImageOps.grayscale(image))
-        if gray.width < 1000:
-            gray = gray.resize((gray.width * 2, gray.height * 2))
-        prepared = BytesIO()
-        gray.save(prepared, format='PNG')
-    try:
-        result = subprocess.run(['tesseract', 'stdin', 'stdout', '--psm', '11',
-                                 '-c', 'tessedit_char_whitelist=0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'tsv'],
-                                input=prepared.getvalue(), capture_output=True, timeout=10, check=True)
-    except (OSError, subprocess.SubprocessError):
-        return None, None
-    lines = {}
-    for row in csv.DictReader(StringIO(result.stdout.decode()), delimiter='\t'):
-        word = re.sub(r'[^A-Z0-9]', '', row['text'].upper())
-        confidence = float(row['conf'])
-        if word and confidence >= 0:
-            line = (row['block_num'], row['par_num'], row['line_num'])
-            lines.setdefault(line, []).append((word, confidence / 100))
-    candidates = [(''.join(word for word, _ in words), min(score for _, score in words)) for words in lines.values()]
-    pairs = [(a + b, min(score_a, score_b)) for (a, score_a), (b, score_b) in zip(candidates, candidates[1:])]
-    return max((item for item in candidates + pairs if PLATE_PATTERN.fullmatch(item[0])),
-               key=lambda item: item[1], default=(None, None))
+        rgb = image.convert('RGB')
+
+    from . import plate_onnx
+
+    return plate_onnx.recognize(rgb, PLATE_PATTERN)

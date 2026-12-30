@@ -11,3 +11,4 @@ __pycache__/
 /frontend/.env.local
 /include/parking_secrets.h
 /firmware/camera/include/camera_secrets.h
+/backend/models/*.onnx
