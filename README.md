@@ -59,10 +59,22 @@ Kiểm tra nghiệp vụ âm thanh: `python -m unittest discover -s test -p "tes
 
 ## Chạy backend và giao diện
 
-1. Sao chép `.env.example` thành `.env`. Đặt mật khẩu PostgreSQL, mã truy cập quản lý, mật khẩu MinIO và thông tin HiveMQ. HiveMQ Cloud dùng TLS; giữ `MQTT_TLS=true` và nhập hostname, cổng, username, password từ cluster. Với broker thử nghiệm trong mạng riêng, có thể chọn `MQTT_TLS=false` và cổng `1883`.
-2. Chạy `docker compose up --build -d`. Mở `http://localhost:8080` và nhập `ADMIN_TOKEN`. OpenAPI ở `/docs`. Backend tự chạy các migration chưa áp dụng.
-3. Đăng ký UID trong trang quản lý. Khi ESP32 gửi snapshot, trạng thái bốn ô chuyển từ chưa biết sang trống hoặc có xe. Chọn ô và nhập biển số trong chi tiết lượt khi chạy bản không camera.
-4. Với thiết bị cần gọi API từ mạng LAN, đặt `API_BIND_ADDRESS` thành địa chỉ máy chủ mà camera truy cập được. Dùng HTTPS và CA của máy chủ ở môi trường triển khai.
+1. Sao chép `.env.example` thành `.env`. Đặt mật khẩu PostgreSQL, MinIO và thông tin broker. Với HiveMQ Cloud, giữ `MQTT_TLS=true` và nhập hostname, cổng, username, password từ cluster. Với broker thử nghiệm trong mạng riêng, đặt `MQTT_TLS=false` và cổng `1883`.
+2. Cấu hình tài khoản quản trị và SMTP như bên dưới. Chạy `docker compose up --build -d`, rồi đăng nhập tại `http://localhost:8080`. OpenAPI ở `/docs`. Backend tự chạy các migration chưa áp dụng.
+3. Mở tab **Đăng ký thẻ**, quẹt thẻ mới và bấm **Đăng ký thẻ** bên cạnh UID vừa hiện dưới mục **Thẻ mới chưa đăng ký**. Khi ESP32 gửi snapshot, trạng thái bốn ô chuyển từ chưa biết sang trống hoặc có xe. Khi xe đã vào, có thể gán ô và nhập biển số trong chi tiết lượt. Ô đỗ được gán cho lượt gửi, còn thẻ có thể dùng lại ở ô khác trong lượt sau.
+4. Nếu cần mở trang quản lý từ máy khác trong mạng LAN, đặt `API_BIND_ADDRESS` thành địa chỉ LAN của máy chủ.
+
+### Đăng nhập và đăng ký bằng email
+
+- Tạo khóa ngẫu nhiên bằng `python -c "import secrets; print(secrets.token_urlsafe(32))"` và đặt vào `JWT_SECRET`. Đặt `ADMIN_EMAIL` và `ADMIN_PASSWORD` (12–128 ký tự) để backend tạo tài khoản quản trị đầu tiên khi khởi động. Các giá trị khởi tạo này chỉ dùng khi chưa có quản trị viên.
+- Đặt `PUBLIC_APP_URL` là địa chỉ giao diện mà người nhận email có thể mở. Cấu hình `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, `SMTP_SECURITY` và thông tin SMTP nếu máy chủ thư yêu cầu. Dùng `starttls` với cổng 587 hoặc `ssl` với cổng 465 theo nhà cung cấp.
+- Chọn **Đăng ký bằng email**, mở liên kết xác minh trong vòng 30 phút và đặt mật khẩu. Quản trị viên duyệt tài khoản ở tab **Tài khoản**. JWT dùng cho API quản lý và WebSocket, có thời hạn một giờ.
+
+### Thử luồng gửi xe khi tắt camera
+
+Giữ `CAMERA_ENABLED=false` khi thử luồng gửi xe. Đăng ký thẻ, xác nhận bãi còn chỗ, quẹt thẻ vào, cho xe qua barie, rồi quẹt lại để lấy QR. Sau khi nhân viên xác nhận đã nhận tiền trên web, cho xe qua barie ra và kiểm tra lượt đã đóng. Có thể nhập biển số và gán ô từ trang quản lý.
+
+Thử camera riêng bằng trang xem ảnh tại `http://<IP-camera>:8081`. Lấy mật khẩu xem ảnh từ Serial 115200, rồi chọn **Chụp một ảnh** để kiểm tra ảnh và góc lắp.
 
 ### Phát triển giao diện với Vite
 
@@ -79,13 +91,13 @@ Mở `http://localhost:5174`. Vite chuyển `/api` và `/healthz` đến backend
 ## Cấu hình thiết bị
 
 - **ESP32 cổng:** Sao chép `include/parking_secrets.example.h` thành `include/parking_secrets.h`. Điền Wi-Fi, thông tin broker, CA của broker và `PARKING_DEVICE_ID` khớp `GATE_DEVICE_ID`. Build và nạp firmware ở thư mục gốc. Nạp `uploadfs` để ESP32 có các file MP3. Khi chưa có cấu hình MQTT, firmware chạy chế độ thử RFID/OLED cũ.
-- **ESP32-CAM:** Sao chép `firmware/camera/include/camera_secrets.example.h` thành `camera_secrets.h` cùng thư mục. Đặt ID khớp `CAMERA_ID`, URL backend, `CAMERA_TOKEN` và CA. Build/nạp từ `firmware/camera/`. Bật `CAMERA_ENABLED=true` sau khi camera đã kết nối. Backend chạy Tesseract và đưa ảnh mờ hoặc biển ra không khớp vào màn hình duyệt. Điều chỉnh góc camera cho biển số chiếm phần lớn ảnh.
-- **Broker:** Cho thiết bị cổng publish `smart-parking/gate-01/events/+` và subscribe `smart-parking/gate-01/commands/+`. Cho camera subscribe `smart-parking/cam-01/commands/+`. Backend có quyền ngược lại cho các topic nó dùng. Thay ID trong các topic theo cấu hình. Các thông điệp MQTT dùng QoS 1, không retain. Giới hạn quyền theo từng tài khoản thiết bị.
+- **ESP32-CAM:** Sao chép `firmware/camera/include/camera_secrets.example.h` thành `camera_secrets.h` cùng thư mục. Đặt ID khớp `CAMERA_ID`, cấu hình broker và CA của broker khi dùng TLS. Đặt `CAMERA_API_TOKEN` trong firmware cùng giá trị với `CAMERA_TOKEN` ở backend để ký từng gói JPEG. Build/nạp từ `firmware/camera/` và bật `CAMERA_ENABLED=true`. Camera gửi JPEG tối đa 2.000.000 byte qua MQTT, chia thành các phần 8 KiB. Backend ghép ảnh, lưu vào MinIO, đọc biển bằng hai model Nano ONNX và đưa ảnh mờ hoặc biển ra không khớp vào màn hình duyệt. Xem [cách chuẩn bị model ONNX](backend/models/README.md).
+- **Broker:** Cho thiết bị cổng publish `smart-parking/gate-01/events/+` và subscribe `smart-parking/gate-01/commands/+`. Cho camera subscribe `smart-parking/cam-01/commands/+` và publish `smart-parking/cam-01/events/image-chunk`. Backend có quyền ngược lại cho các topic nó dùng. Thay ID trong các topic theo cấu hình. Các thông điệp MQTT dùng QoS 1, không retain. Giới hạn quyền theo từng tài khoản thiết bị.
 - **Barie:** Cấu hình và thử cảm biến siêu âm ở vùng xe chạy qua. Firmware chỉ ghi nhận xe đã qua sau khi thấy vật cản rồi vùng đo ổn định trở lại. Khi đã mở, nếu cảm biến trả về khoảng cách không hợp lệ, giữ barie mở chờ có số đo hợp lệ. Cần kiểm chứng góc servo, ngưỡng cảm biến và tình huống mất điện trên mô hình trước khi chạy thực tế.
 
 ## Thanh toán
 
-Điền `VIETQR_BANK_BIN`, `VIETQR_ACCOUNT_NO` và `PARKING_FEE_VND`. Firmware vẽ VietQR với mã đơn riêng của lượt gửi trên OLED. Để tự động xác nhận chuyển khoản, nối nhà cung cấp thực tế qua adapter gọi `POST /api/v1/payments/webhooks/signed`. Gửi JSON có `order_code`, `transaction_id`, `amount_vnd` và `status` bằng `paid`. Header `X-Payment-Signature` là HMAC-SHA256 dạng hex của **body nguyên gốc** bằng `PAYMENT_WEBHOOK_SECRET`. Adapter phải xác minh callback theo giao thức nhà cung cấp trước khi gọi API này. Chỉ mã QR không xác nhận được tiền đã về.
+Điền `VIETQR_BANK_BIN`, `VIETQR_ACCOUNT_NO` và `PARKING_FEE_VND`. OLED và mục **Lượt gửi xe → Xem QR** hiển thị VietQR của cùng đơn. Nhân viên đăng nhập, mở **Kiểm tra thanh toán** và đối chiếu giao dịch báo có trong app ngân hàng với số tiền và nội dung chuyển khoản trên web. Bấm **Xác nhận đã nhận tiền** để ghi trạng thái, lưu tài khoản xác nhận và cho phép mở barie ra. Chọn **Chưa nhận tiền** nếu đơn vẫn cần chờ. Đơn đã hết hạn cần được đối soát theo mã đơn cũ.
 
 ## Trạng thái và dữ liệu
 
