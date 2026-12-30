@@ -1,4 +1,5 @@
 import os
+from email.utils import formataddr
 from pathlib import Path
 
 
@@ -8,9 +9,23 @@ def enabled(name: str, default: str = 'false') -> bool:
 
 ROOT = Path(os.getenv('PROJECT_ROOT', str(Path(__file__).resolve().parents[2])))
 DATABASE_URL = os.getenv('DATABASE_URL', '' if os.getenv('PGHOST') else 'postgresql://parking:parking@localhost:5432/parking')
-ADMIN_TOKEN = os.getenv('ADMIN_TOKEN', '')
+JWT_SECRET = os.getenv('JWT_SECRET', '')
+ADMIN_EMAIL = os.getenv('ADMIN_EMAIL', '')
+ADMIN_PASSWORD = os.getenv('ADMIN_PASSWORD', '')
+PUBLIC_APP_URL = os.getenv('PUBLIC_APP_URL', 'http://localhost:8080').rstrip('/')
+SMTP_HOST = os.getenv('SMTP_HOST', '')
+SMTP_PORT = int(os.getenv('SMTP_PORT', '587'))
+legacy_smtp_security = os.getenv('SMTP_SECURITY', 'starttls').lower()
+SMTP_USE_TLS = enabled('SMTP_USE_TLS', 'true' if legacy_smtp_security == 'starttls' else 'false')
+SMTP_USE_SSL = enabled('SMTP_USE_SSL', 'true' if legacy_smtp_security == 'ssl' else 'false')
+SMTP_SECURITY = 'ssl' if SMTP_USE_SSL else 'starttls' if SMTP_USE_TLS else 'none'
+SMTP_USERNAME = os.getenv('SMTP_USERNAME', '')
+SMTP_PASSWORD = os.getenv('SMTP_PASSWORD', '')
+SMTP_FROM_EMAIL = os.getenv('SMTP_FROM_EMAIL', os.getenv('SMTP_FROM', ''))
+SMTP_FROM_NAME = os.getenv('SMTP_FROM_NAME', '')
+SMTP_FROM = formataddr((SMTP_FROM_NAME, SMTP_FROM_EMAIL)) if SMTP_FROM_NAME else SMTP_FROM_EMAIL
+SMTP_TIMEOUT_SECONDS = max(1, int(os.getenv('SMTP_TIMEOUT_SECONDS', '10')))
 CAMERA_TOKEN = os.getenv('CAMERA_TOKEN', '')
-PAYMENT_WEBHOOK_SECRET = os.getenv('PAYMENT_WEBHOOK_SECRET', '')
 PARKING_FEE_VND = int(os.getenv('PARKING_FEE_VND', '5000'))
 VIETQR_BANK_BIN = os.getenv('VIETQR_BANK_BIN', '')
 VIETQR_ACCOUNT_NO = os.getenv('VIETQR_ACCOUNT_NO', '')

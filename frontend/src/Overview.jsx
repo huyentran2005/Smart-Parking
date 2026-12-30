@@ -27,7 +27,7 @@ export default function Overview({ parking }) {
       <div id="parking-scene" className={`parking-scene${topView ? ' top-view' : ''}`} aria-hidden="true">
         <div className="parking-deck">
           <div className="parking-curb" />
-          <div id="model-slots" className="model-slots">
+          <div id="model-slots" className="model-slots" style={{ gridTemplateColumns: `repeat(${Math.max(1, slots.length)}, minmax(0, 1fr))` }}>
             {slots.map(slot => <div key={slot.id} className="model-bay" data-state={slotState(slot.occupied)}>
               <span className="bay-number">{slot.code}</span>
               {slot.occupied && <div className="model-car">{carSides.map(side => <i key={side} className={`car-${side}`} />)}</div>}

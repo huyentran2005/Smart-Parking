@@ -14,6 +14,7 @@
 #include <ArduinoJson.h>
 #include <ParkingTransport.h>
 #include <esp_system.h>
+#include <sys/time.h>
 
 namespace {
 ParkingTransport transport;
@@ -22,29 +23,40 @@ String receivedPayload;
 String pendingScan;
 String passageEvent;
 String passagePayload;
+String manualGateCommandId;
+String gateControlPayloads[4];
 String commandId;
 String direction;
 String recentCommands[12];
 unsigned int recentIndex = 0;
+unsigned int gateControlRead = 0;
+unsigned int gateControlCount = 0;
 String bootId;
 uint32_t eventCounter = 0;
 uint32_t slotGeneration = 0;
 bool oledAvailable = false;
 bool paymentDisplayed = false;
-bool slotsDirty = true;
-bool slotReports[4] = {};
+struct SlotReading {
+  bool occupied = false;
+  bool reported = false;
+  int64_t observedAtMs = 0;
+};
+SlotReading slotReadings[4];
+bool entrySlotOccupiedAtOpen[4];
+unsigned long entrySlotCandidateSince[4];
+int entrySlotChannel = 0;
 int availableShown = -1;
 long sessionId = 0;
 int64_t commandExpiry = 0;
 unsigned long openedAt = 0;
 unsigned long lastSensorAt = 0;
 unsigned long lastSlotSendAt = 0;
-unsigned long lastSnapshotAt = 0;
 unsigned long lastScanAt = 0;
 unsigned long clearSince = 0;
 unsigned long occupiedSince = 0;
 bool waitingForAudio = false;
 bool barrierOpen = false;
+bool manualPassage = false;
 bool vehicleSeen = false;
 bool approachSeen = false;
 bool obstructionWarned = false;
@@ -54,6 +66,45 @@ unsigned long paymentShownAt = 0;
 long paymentSessionId = 0;
 
 String nextEventId() { return bootId + '-' + String(++eventCounter); }
+
+void snapshotEntrySlots() {
+  entrySlotChannel = 0;
+  for (int index = 0; index < 4; ++index) {
+    entrySlotOccupiedAtOpen[index] = infrared_detect(index + 1);
+    entrySlotCandidateSince[index] = 0;
+  }
+}
+
+int detectNewEntrySlot() {
+  if (entrySlotChannel) return entrySlotChannel;
+  for (int index = 0; index < 4; ++index) {
+    const bool occupied = infrared_detect(index + 1);
+    if (!occupied) {
+      entrySlotOccupiedAtOpen[index] = false;
+      entrySlotCandidateSince[index] = 0;
+      continue;
+    }
+    if (entrySlotOccupiedAtOpen[index]) continue;
+    if (!entrySlotCandidateSince[index]) entrySlotCandidateSince[index] = millis();
+    else if (millis() - entrySlotCandidateSince[index] >= 400) {
+      entrySlotChannel = index + 1;
+      Serial.printf("[Gate] New vehicle detected in parking slot A%d\n", entrySlotChannel);
+      return entrySlotChannel;
+    }
+  }
+  return 0;
+}
+
+void reportGateControlResult(const String& id, const char* result) {
+  if (id.isEmpty() || gateControlCount >= 4) return;
+  StaticJsonDocument<220> doc;
+  doc["event_id"] = nextEventId();
+  doc["command_id"] = id;
+  doc["result"] = result;
+  const unsigned int index = (gateControlRead + gateControlCount) % 4;
+  serializeJson(doc, gateControlPayloads[index]);
+  ++gateControlCount;
+}
 
 void receive(String& topic, String& payload) {
   if (receivedTopic.isEmpty()) {
@@ -102,7 +153,65 @@ void acceptCommand() {
     paymentShownAt = 0;
     availableShown = -1;
     waitingForAudio = true;
-    audio_enqueue(direction == "entry" ? "/welcome.mp3" : "/payment_success.mp3");
+    const bool exitApproved = direction == "exit";
+    audio_enqueue(exitApproved ? "/payment_success.mp3" : "/welcome.mp3", exitApproved);
+  } else if (topic.endsWith("/manual-open")) {
+    if (barrierOpen || waitingForAudio || !passagePayload.isEmpty()) {
+      Serial.println("[Gate] Manual open ignored: gate is busy");
+      reportGateControlResult(id, "rejected_busy");
+      return;
+    }
+    paymentDisplayed = false;
+    paymentShownAt = 0;
+    manualPassage = true;
+    vehicleSeen = false;
+    clearSince = 0;
+    occupiedSince = 0;
+    obstructionWarned = false;
+    openedAt = millis();
+    direction = "";
+    sessionId = 0;
+    commandId = "";
+    manualGateCommandId = id;
+    barrier_open();
+    barrierOpen = true;
+    reportGateControlResult(id, "opened");
+    Serial.println("[Gate] Opened manually; ultrasonic will close after passage");
+  } else if (topic.endsWith("/manual-close")) {
+    if (waitingForAudio) {
+      Serial.println("[Gate] Manual close delayed: approval audio is still playing");
+      reportGateControlResult(id, "rejected_busy");
+      return;
+    }
+    if (!barrierOpen) {
+      Serial.println("[Gate] Manual close ignored: gate is already closed");
+      reportGateControlResult(id, "already_closed");
+      return;
+    }
+    const float distance = getDistance();
+    if (distance <= 0) {
+      Serial.printf("[Gate] Manual close blocked; sensor distance=%.1f cm\n", distance);
+      reportGateControlResult(id, "sensor_unavailable");
+      audio_enqueue("/warning.mp3", true);
+      return;
+    }
+    if (distance < CAR_DISTANCE) {
+      Serial.printf("[Gate] Manual close blocked; sensor distance=%.1f cm\n", distance);
+      reportGateControlResult(id, "blocked_obstruction");
+      audio_enqueue("/warning.mp3", true);
+      return;
+    }
+    barrier_close();
+    barrierOpen = false;
+    if (!manualPassage) {
+      reportPassage(vehicleSeen ? "vehicle-passed" : "gate-timeout");
+    }
+    reportGateControlResult(id, "closed");
+    manualPassage = false;
+    manualGateCommandId = "";
+    clearSince = 0;
+    occupiedSince = 0;
+    Serial.println("[Gate] Closed manually; lane reported clear");
   } else if (topic.endsWith("/notice")) {
     Serial.printf("[Parking] %s\n", doc["text"] | "");
     const char* sound = doc["audio"] | "";
@@ -134,11 +243,13 @@ void updateBarrier() {
       occupiedSince = 0;
       obstructionWarned = false;
       openedAt = millis();
+      if (direction == "entry") snapshotEntrySlots();
     }
   }
   if (!barrierOpen || millis() - lastSensorAt < 100) return;
   lastSensorAt = millis();
   const float distance = getDistance();
+  if (!manualPassage && direction == "entry") detectNewEntrySlot();
   if (!obstructionWarned && millis() - openedAt >= 15000) {
     obstructionWarned = true;
     audio_enqueue("/warning.mp3", true);
@@ -156,11 +267,37 @@ void updateBarrier() {
   }
   occupiedSince = 0;
   if (!clearSince) clearSince = millis();
+  if (!manualPassage && direction == "entry") {
+    if (!entrySlotChannel) {
+      if (millis() - openedAt < 60000) return;
+      barrier_close();
+      barrierOpen = false;
+      reportPassage("gate-timeout");
+      audio_enqueue("/warning.mp3", true);
+      Serial.println("[Gate] Entry timed out before a parking slot was occupied");
+      return;
+    }
+    if (millis() - clearSince < 700) return;
+    barrier_close();
+    barrierOpen = false;
+    reportPassage("vehicle-passed");
+    audio_enqueue("/park_success.mp3");
+    entrySlotChannel = 0;
+    manualGateCommandId = "";
+    Serial.println("[Gate] Entry slot occupied and lane clear; gate closed");
+    return;
+  }
   if (millis() - clearSince < 700 || (!vehicleSeen && millis() - openedAt < 15000)) return;
   barrier_close();
   barrierOpen = false;
-  reportPassage(vehicleSeen ? "vehicle-passed" : "gate-timeout");
-  audio_enqueue(vehicleSeen ? (direction == "entry" ? "/park_success.mp3" : "/exit.mp3") : "/warning.mp3");
+  if (!manualPassage) {
+    reportPassage(vehicleSeen ? "vehicle-passed" : "gate-timeout");
+    audio_enqueue(vehicleSeen ? (direction == "entry" ? "/park_success.mp3" : "/exit.mp3") : "/warning.mp3");
+  } else {
+    reportGateControlResult(manualGateCommandId, "auto_closed");
+  }
+  manualPassage = false;
+  manualGateCommandId = "";
 }
 
 void updateApproach() {
@@ -177,29 +314,41 @@ void updateApproach() {
   approachSeen = present;
 }
 
-void publishSlots() {
+bool publishSlots() {
+  if (!ParkingTransport::clockReady()) return false;
   const bool newConnection = slotGeneration != transport.generation();
-  const bool snapshotDue = newConnection || slotsDirty || millis() - lastSnapshotAt >= 30000;
-  if (millis() - lastSlotSendAt < 500 && !newConnection) return;
+  if (millis() - lastSlotSendAt < 500 && !newConnection) return false;
+  if (newConnection) {
+    slotGeneration = transport.generation();
+    for (auto& reading : slotReadings) reading = SlotReading{};
+  }
   lastSlotSendAt = millis();
+  timeval now{};
+  gettimeofday(&now, nullptr);
+  const int64_t observedAtMs = static_cast<int64_t>(now.tv_sec) * 1000 + now.tv_usec / 1000;
   for (int index = 0; index < 4; ++index) {
+    auto& reading = slotReadings[index];
     const bool occupied = infrared_detect(index + 1);
-    if (!snapshotDue && occupied == slotReports[index]) continue;
-    StaticJsonDocument<160> doc;
+    if (!reading.observedAtMs || occupied != reading.occupied) {
+      reading.occupied = occupied;
+      reading.reported = false;
+      reading.observedAtMs = observedAtMs;
+    }
+  }
+  for (int index = 0; index < 4; ++index) {
+    auto& reading = slotReadings[index];
+    if (reading.reported) continue;
+    StaticJsonDocument<192> doc;
     doc["event_id"] = nextEventId();
     doc["sensor_channel"] = index + 1;
-    doc["occupied"] = occupied;
+    doc["occupied"] = reading.occupied;
+    doc["occurred_at_ms"] = reading.observedAtMs;
     String payload;
     serializeJson(doc, payload);
-    if (!transport.send("slot-changed", payload)) {
-      slotsDirty = true;
-      return;
-    }
-    slotReports[index] = occupied;
+    if (!transport.send("slot-changed", payload)) return false;
+    reading.reported = true;
   }
-  slotsDirty = false;
-  if (snapshotDue) lastSnapshotAt = millis();
-  slotGeneration = transport.generation();
+  return true;
 }
 }  // namespace
 
@@ -257,10 +406,18 @@ void parking_gate_update() {
   }
   acceptCommand();
   if (!audio_is_playing() && !barrierOpen) {
-    publishSlots();
+    const bool slotsChecked = publishSlots();
     if (!passagePayload.isEmpty() && transport.send(passageEvent.c_str(), passagePayload)) passagePayload = "";
     if (!pendingScan.isEmpty()) {
-      if (millis() - lastScanAt > 5000 || transport.send("card-scan", pendingScan)) pendingScan = "";
+      // Send any changed slot readings before the backend evaluates the card scan.
+      if (millis() - lastScanAt > 5000 || (slotsChecked && transport.send("card-scan", pendingScan))) pendingScan = "";
+    }
+    if (gateControlCount) {
+      if (transport.send("gate-control-result", gateControlPayloads[gateControlRead])) {
+        gateControlPayloads[gateControlRead] = "";
+        gateControlRead = (gateControlRead + 1) % 4;
+        --gateControlCount;
+      }
     }
   }
   if (oledAvailable && !paymentDisplayed) {

@@ -96,23 +96,36 @@ class MqttBridge:
             or not isinstance(data['command_id'], str)
         ):
             raise ValueError('Invalid passage event')
-        if event == 'slot-changed' and (
-            type(data['occupied']) is not bool or type(data['sensor_channel']) is not int
-            or not 1 <= data['sensor_channel'] <= 4
+        if event == 'gate-control-result' and (
+            not isinstance(data.get('command_id'), str) or len(data['command_id']) != 36
+            or data.get('result') not in ('opened', 'closed', 'already_closed', 'auto_closed',
+                                          'blocked_obstruction', 'sensor_unavailable', 'rejected_busy')
         ):
-            raise ValueError('Invalid slot reading')
+            raise ValueError('Invalid gate control result')
+        if event == 'slot-changed':
+            if (type(data['occupied']) is not bool or type(data['sensor_channel']) is not int
+                    or not 1 <= data['sensor_channel'] <= 4):
+                raise ValueError('Invalid slot reading')
+            occurred_at_ms = data.get('occurred_at_ms')
+            if 'occurred_at_ms' in data and (type(occurred_at_ms) is not int
+                    or not 1_700_000_000_000 <= occurred_at_ms <= (time() + 5) * 1000):
+                raise ValueError('Invalid slot reading timestamp')
         with transaction(workflow=True) as conn:
             fresh = conn.execute('INSERT INTO mqtt_events (device_id,event_id) VALUES (%s,%s) ON CONFLICT DO NOTHING',
                                  (device, event_id)).rowcount
             if not fresh:
                 return
             if event == 'card-scan':
-                workflow.card_scan(conn, device, data['uid'])
+                workflow.card_scan(conn, device, data['uid'], occurred_at=data['occurred_at'])
             elif event in ('vehicle-passed', 'gate-timeout'):
                 workflow.gate_result(conn, device, event, data)
+            elif event == 'gate-control-result':
+                workflow.gate_control_result(conn, device, data)
             elif event == 'slot-changed':
-                conn.execute('UPDATE parking_slots SET occupied=%s, updated_at=now() WHERE sensor_channel=%s',
-                             (data['occupied'], data['sensor_channel']))
+                conn.execute('''UPDATE parking_slots AS slot SET occupied=%s, updated_at=reading.observed_at
+                    FROM (SELECT COALESCE(to_timestamp(%s::double precision / 1000), now()) AS observed_at) AS reading
+                    WHERE slot.sensor_channel=%s AND (slot.updated_at IS NULL OR slot.updated_at < reading.observed_at)''',
+                    (data['occupied'], occurred_at_ms, data['sensor_channel']))
 
     def send_commands(self):
         last_expiry_check = 0
@@ -137,6 +150,8 @@ class MqttBridge:
                         receipt.wait_for_publish(timeout=4)
                         if receipt.is_published():
                             conn.execute('UPDATE mqtt_outbox SET published_at=now() WHERE id=%s', (item['id'],))
+                            conn.execute("""UPDATE gate_control_commands SET status='published', updated_at=now()
+                                WHERE id=%s AND status='queued'""", (item['id'],))
             except Exception:
                 log.exception('MQTT command delivery will retry before expiry')
                 self.stop_requested.wait(1)

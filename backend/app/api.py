@@ -1,6 +1,6 @@
-import hashlib
 import hmac
 import re
+from base64 import b64encode
 from typing import Literal
 from uuid import UUID
 
@@ -8,9 +8,10 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 from fastapi.concurrency import run_in_threadpool
 from PIL import Image, UnidentifiedImageError
 from psycopg.errors import UniqueViolation
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 
-from . import config, storage, workflow
+from . import config, storage, vietqr, workflow
+from .auth import operator, owner
 from .db import transaction
 
 
@@ -19,20 +20,17 @@ def require_token(received, expected):
         raise HTTPException(401, 'Invalid credentials')
 
 
-def admin(authorization: str | None = Header(None)):
-    require_token(authorization, config.ADMIN_TOKEN)
-
-
 def camera(authorization: str | None = Header(None)):
     require_token(authorization, config.CAMERA_TOKEN)
 
 
-dashboard = APIRouter(prefix='/api/v1', dependencies=[Depends(admin)])
+dashboard = APIRouter(prefix='/api/v1', dependencies=[Depends(operator)])
 integrations = APIRouter(prefix='/api/v1')
 
 
 class CardCreate(BaseModel):
     uid: str = Field(min_length=8, max_length=20)
+    from_scan: bool = False
 
 
 class CardUpdate(BaseModel):
@@ -48,32 +46,88 @@ class CaptureReview(BaseModel):
     license_plate: str = Field(min_length=5, max_length=16)
 
 
-class PaymentNotice(BaseModel):
-    order_code: str = Field(min_length=1, max_length=40)
-    transaction_id: str = Field(min_length=1, max_length=100)
-    amount_vnd: int = Field(gt=0, strict=True)
-    status: Literal['paid']
+class PaymentConfirmation(BaseModel):
+    received: Literal[True]
+
+
+class GateControl(BaseModel):
+    action: Literal['open', 'close']
+
+
+class ParkingSettings(BaseModel):
+    fee_vnd: int = Field(gt=0, le=2_147_483_647, strict=True)
+    ir_sensor_count: int = Field(ge=1, le=4, strict=True)
+
+
+@dashboard.get('/parking/settings', dependencies=[Depends(owner)])
+def get_parking_settings():
+    with transaction() as conn:
+        settings = conn.execute('SELECT fee_vnd, ir_sensor_count FROM parking_settings WHERE id').fetchone()
+        return settings or {'fee_vnd': config.PARKING_FEE_VND, 'ir_sensor_count': 4}
+
+
+@dashboard.put('/parking/settings', dependencies=[Depends(owner)])
+def save_parking_settings(body: ParkingSettings):
+    with transaction(workflow=True) as conn:
+        blocked = conn.execute('''SELECT 1 FROM active_parking_slots sl
+            WHERE sl.sensor_channel > %s AND (sl.occupied IS TRUE OR EXISTS (
+                SELECT 1 FROM parking_sessions s
+                WHERE s.slot_id=sl.id AND s.status NOT IN ('closed', 'cancelled')
+            )) LIMIT 1''', (body.ir_sensor_count,)).fetchone()
+        if blocked:
+            raise HTTPException(409, 'Ô cần tắt vẫn có xe hoặc đang được gán cho lượt gửi chưa kết thúc.')
+        return conn.execute('''INSERT INTO parking_settings (fee_vnd, ir_sensor_count) VALUES (%s, %s)
+            ON CONFLICT (id) DO UPDATE SET fee_vnd=EXCLUDED.fee_vnd, ir_sensor_count=EXCLUDED.ir_sensor_count
+            RETURNING fee_vnd, ir_sensor_count''', (body.fee_vnd, body.ir_sensor_count)).fetchone()
+
+
+@dashboard.get('/gate/control')
+def get_gate_control():
+    with transaction() as conn:
+        return workflow.gate_control_status(conn, config.GATE_DEVICE_ID)
+
+
+@dashboard.post('/gate/control')
+def control_gate(body: GateControl, account=Depends(operator)):
+    try:
+        with transaction(workflow=True) as conn:
+            command_id = workflow.create_gate_control(conn, config.GATE_DEVICE_ID, body.action, account['id'])
+    except workflow.GateControlConflict as error:
+        raise HTTPException(409, str(error)) from error
+    if command_id is None:
+        return {'status': 'already_closed', 'command_id': None}
+    return {'status': 'queued', 'command_id': str(command_id)}
 
 
 @dashboard.get('/parking/summary')
 def summary():
-    with transaction() as conn:
-        return conn.execute('''SELECT count(*) AS total, count(*) FILTER (WHERE occupied=false) AS available,
-            count(*) FILTER (WHERE occupied=true) AS occupied, count(*) FILTER (WHERE occupied IS NULL) AS unknown
-            FROM parking_slots''').fetchone()
+    return parking_state()['summary']
 
 
 @dashboard.get('/parking/slots')
 def slots():
     with transaction() as conn:
-        return conn.execute('SELECT * FROM parking_slots ORDER BY sensor_channel').fetchall()
+        return conn.execute('SELECT * FROM active_parking_slots ORDER BY sensor_channel').fetchall()
+
+
+@dashboard.get('/parking/state')
+def parking_state():
+    rows = slots()
+    occupied = sum(row['occupied'] is True for row in rows)
+    available = sum(row['occupied'] is False for row in rows)
+    return {'slots': rows, 'summary': {
+        'total': len(rows), 'available': available, 'occupied': occupied,
+        'unknown': len(rows) - available - occupied,
+    }}
 
 
 SESSION_FIELDS = '''SELECT s.*, c.uid AS card_uid, sl.code AS slot_code,
-    p.order_code, p.amount_vnd, p.status AS payment_status
+    p.order_code, p.amount_vnd, p.status AS payment_status, p.paid_at AS payment_paid_at,
+    staff.email AS payment_confirmed_by
     FROM parking_sessions s JOIN rfid_cards c ON s.card_id=c.id
     LEFT JOIN parking_slots sl ON s.slot_id=sl.id
-    LEFT JOIN LATERAL (SELECT * FROM payments WHERE session_id=s.id ORDER BY id DESC LIMIT 1) p ON true'''
+    LEFT JOIN LATERAL (SELECT * FROM payments WHERE session_id=s.id ORDER BY id DESC LIMIT 1) p ON true
+    LEFT JOIN parking_accounts staff ON p.confirmed_by_account_id=staff.id'''
 
 
 @dashboard.get('/parking/sessions')
@@ -101,6 +155,28 @@ def get_session(session_id: int):
         return row
 
 
+@dashboard.get('/parking/sessions/{session_id}/payment-qr/{order_code}')
+def get_payment_qr(session_id: int, order_code: str, response: Response):
+    with transaction() as conn:
+        payment = conn.execute('''SELECT p.*,
+            EXTRACT(EPOCH FROM (p.created_at + %s * interval '1 second' - now())) AS seconds_left
+            FROM payments p JOIN parking_sessions s ON s.id=p.session_id
+            WHERE p.session_id=%s AND p.order_code=%s AND p.status='pending' AND s.status='awaiting_payment'
+              AND p.created_at > now() - %s * interval '1 second' ''',
+            (config.PAYMENT_TIMEOUT_SECONDS, session_id, order_code, config.PAYMENT_TIMEOUT_SECONDS)).fetchone()
+    if not payment:
+        raise HTTPException(404, 'Đơn thanh toán không còn hiệu lực.')
+    bank_bin, account_no = workflow.payment_recipient(payment)
+    try:
+        payload = vietqr.payment_payload(bank_bin, account_no, payment['amount_vnd'], payment['order_code'])
+    except ValueError:
+        raise HTTPException(409, 'Thông tin thanh toán VietQR không hợp lệ.')
+    response.headers['Cache-Control'] = 'no-store'
+    return {'image': 'data:image/png;base64,' + b64encode(vietqr.qr_png(payload)).decode('ascii'),
+            'expires_in_ms': int(payment['seconds_left'] * 1000), 'amount_vnd': payment['amount_vnd'],
+            'order_code': payment['order_code'], 'bank_bin': bank_bin, 'account_no': account_no}
+
+
 @dashboard.patch('/parking/sessions/{session_id}')
 def update_session(session_id: int, body: SessionUpdate):
     changes = body.model_dump(exclude_unset=True)
@@ -118,7 +194,7 @@ def update_session(session_id: int, body: SessionUpdate):
                 conn.execute('UPDATE parking_sessions SET license_plate=%s WHERE id=%s', (plate, session_id))
             if 'slot_id' in changes:
                 slot = changes['slot_id']
-                if slot is not None and not conn.execute('SELECT id FROM parking_slots WHERE id=%s', (slot,)).fetchone():
+                if slot is not None and not conn.execute('SELECT id FROM active_parking_slots WHERE id=%s', (slot,)).fetchone():
                     raise HTTPException(422, 'Unknown slot')
                 conn.execute('UPDATE parking_sessions SET slot_id=%s WHERE id=%s', (slot, session_id))
             return conn.execute(SESSION_FIELDS + ' WHERE s.id=%s', (session_id,)).fetchone()
@@ -132,14 +208,28 @@ def list_cards():
         return conn.execute('SELECT * FROM rfid_cards ORDER BY id DESC').fetchall()
 
 
+@dashboard.get('/rfid-cards/enrollment-queue')
+def enrollment_queue():
+    with transaction() as conn:
+        return conn.execute("""SELECT uid, scanned_at FROM rfid_enrollment_queue
+            WHERE scanned_at > now() - interval '10 minutes' ORDER BY scanned_at DESC, uid LIMIT 50""").fetchall()
+
+
 @dashboard.post('/rfid-cards', status_code=201)
 def create_card(body: CardCreate):
     uid = body.uid.strip().upper()
-    if not re.fullmatch(r'(?:[0-9A-F]{8}|[0-9A-F]{14}|[0-9A-F]{20})', uid):
+    if not workflow.RFID_UID.fullmatch(uid):
         raise HTTPException(422, 'Invalid RFID UID')
     try:
-        with transaction() as conn:
-            return conn.execute('INSERT INTO rfid_cards (uid) VALUES (%s) RETURNING *', (uid,)).fetchone()
+        with transaction(workflow=True) as conn:
+            if body.from_scan:
+                scan = conn.execute("""SELECT 1 FROM rfid_enrollment_queue
+                    WHERE uid=%s AND scanned_at > now() - interval '10 minutes'""", (uid,)).fetchone()
+                if not scan:
+                    raise HTTPException(409, 'Lượt quẹt đã hết hạn hoặc thẻ đã được tạo. Vui lòng kiểm tra và quẹt lại nếu cần.')
+            card = conn.execute('INSERT INTO rfid_cards (uid) VALUES (%s) RETURNING *', (uid,)).fetchone()
+            conn.execute('DELETE FROM rfid_enrollment_queue WHERE uid=%s', (uid,))
+            return card
     except UniqueViolation as error:
         raise HTTPException(409, 'UID already registered') from error
 
@@ -153,31 +243,14 @@ def update_card(card_id: int, body: CardUpdate):
         return row
 
 
-@integrations.post('/payments/webhooks/{provider}')
-async def payment_webhook(provider: Literal['signed'], request: Request, x_payment_signature: str = Header('')):
-    raw = await read_body(request, 16_384)
-    secret = config.PAYMENT_WEBHOOK_SECRET
-    if not secret:
-        raise HTTPException(503, 'Payment webhook is not configured')
-    expected = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(x_payment_signature, expected):
-        raise HTTPException(401, 'Invalid payment signature')
-    try:
-        notice = PaymentNotice.model_validate_json(raw)
-    except ValidationError as error:
-        raise HTTPException(422, 'Invalid payment event') from error
-
-    def save_payment():
-        with transaction(workflow=True) as conn:
-            return workflow.confirm_payment(conn, notice.order_code, notice.transaction_id, notice.amount_vnd)
-
-    try:
-        confirmed = await run_in_threadpool(save_payment)
-    except UniqueViolation as error:
-        raise HTTPException(409, 'Transaction already assigned to another order') from error
-    if not confirmed:
-        raise HTTPException(409, 'Payment does not match a pending order')
-    return {'accepted': True}
+@dashboard.post('/parking/sessions/{session_id}/payments/{order_code}/confirm')
+def confirm_payment(session_id: int, order_code: str, body: PaymentConfirmation, account=Depends(operator)):
+    with transaction(workflow=True) as conn:
+        if workflow.gate_control_in_progress(conn, config.GATE_DEVICE_ID):
+            raise HTTPException(409, 'Barie đang được điều khiển thủ công. Hãy đợi thao tác đó hoàn tất.')
+        if not workflow.confirm_manual_payment(conn, session_id, order_code, account['id']):
+            raise HTTPException(409, 'Đơn này không còn chờ xác nhận hoặc đã hết hạn.')
+    return {'status': 'paid'}
 
 
 async def read_body(request, maximum):

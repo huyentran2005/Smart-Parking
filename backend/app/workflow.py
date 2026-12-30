@@ -4,7 +4,13 @@ from uuid import uuid4
 
 from psycopg.types.json import Jsonb
 
-from . import config
+from . import config, vietqr
+
+RFID_UID = re.compile(r'(?:[0-9A-F]{8}|[0-9A-F]{14}|[0-9A-F]{20})')
+
+
+class GateControlConflict(Exception):
+    pass
 
 
 def plate_key(value: str | None) -> str:
@@ -38,31 +44,143 @@ def request_capture(conn, session, direction):
             {'text': 'Card accepted; checking plate', 'audio': '/card_success.mp3'})
 
 
+def payment_recipient(payment):
+    if payment and payment.get('bank_bin') and payment.get('account_no'):
+        return payment['bank_bin'], payment['account_no']
+    return config.VIETQR_BANK_BIN, config.VIETQR_ACCOUNT_NO
+
+
 def show_payment(conn, session):
     payment = conn.execute("SELECT * FROM payments WHERE session_id=%s AND status IN ('pending','paid')",
                            (session['id'],)).fetchone()
     if payment and payment['status'] == 'paid':
         gate_allowed(conn, session, 'exit')
         return
-    if not config.VIETQR_BANK_BIN or not config.VIETQR_ACCOUNT_NO:
+    bank_bin, account_no = payment_recipient(payment)
+    if not vietqr.valid_recipient(bank_bin, account_no):
         conn.execute("UPDATE parking_sessions SET status='in_parking' WHERE id=%s", (session['id'],))
         enqueue(conn, session['gate_device_id'], 'notice',
                 {'text': 'QR not configured', 'audio': '/payment_failed.mp3'})
         return
     if not payment:
-        payment = conn.execute('INSERT INTO payments (session_id, order_code, amount_vnd) VALUES (%s,%s,%s) RETURNING *',
-                               (session['id'], 'SP' + uuid4().hex[:16].upper(), config.PARKING_FEE_VND)).fetchone()
+        settings = conn.execute('SELECT fee_vnd FROM parking_settings WHERE id').fetchone()
+        fee_vnd = settings['fee_vnd'] if settings else config.PARKING_FEE_VND
+        payment = conn.execute('''INSERT INTO payments (session_id, order_code, amount_vnd, bank_bin, account_no)
+            VALUES (%s,%s,%s,%s,%s) RETURNING *''',
+            (session['id'], 'SP' + uuid4().hex[:16].upper(), fee_vnd, bank_bin, account_no)).fetchone()
+    elif not payment.get('bank_bin'):
+        conn.execute('UPDATE payments SET bank_bin=%s, account_no=%s WHERE id=%s', (bank_bin, account_no, payment['id']))
     conn.execute("UPDATE parking_sessions SET status='awaiting_payment' WHERE id=%s", (session['id'],))
     enqueue(conn, session['gate_device_id'], 'show-payment', {
         'session_id': session['id'], 'order_code': payment['order_code'], 'amount_vnd': payment['amount_vnd'],
-        'bank_bin': config.VIETQR_BANK_BIN, 'account_no': config.VIETQR_ACCOUNT_NO,
+        'bank_bin': bank_bin, 'account_no': account_no,
     })
 
 
-def card_scan(conn, device, uid):
-    card = conn.execute('SELECT * FROM rfid_cards WHERE uid=%s', (uid.upper(),)).fetchone()
+def expire_gate_controls(conn, device):
+    conn.execute("""UPDATE gate_control_commands SET status='expired', updated_at=now(), result='no_device_ack'
+        WHERE gate_device_id=%s AND status IN ('queued','published') AND expires_at<=now()""", (device,))
+
+
+def gate_control_in_progress(conn, device):
+    expire_gate_controls(conn, device)
+    pending = conn.execute("""SELECT 1 FROM gate_control_commands WHERE gate_device_id=%s
+        AND status IN ('queued','published') LIMIT 1""", (device,)).fetchone()
+    state = conn.execute('SELECT state FROM gate_control_state WHERE gate_device_id=%s', (device,)).fetchone()
+    return bool(pending or (state and state['state'] == 'open'))
+
+
+def create_gate_control(conn, device, action, account_id):
+    expire_gate_controls(conn, device)
+    pending = conn.execute("""SELECT id, action FROM gate_control_commands WHERE gate_device_id=%s
+        AND status IN ('queued','published') FOR UPDATE""", (device,)).fetchone()
+    if pending:
+        raise GateControlConflict('Đang có một lệnh barie chờ ESP32 phản hồi. Vui lòng đợi.')
+
+    active_passage = conn.execute("""SELECT status FROM parking_sessions WHERE gate_device_id=%s AND status IN
+        ('awaiting_entry_capture','awaiting_entry_review','entry_allowed','awaiting_exit_capture',
+         'awaiting_exit_review','awaiting_payment','exit_allowed') LIMIT 1""", (device,)).fetchone()
+    if active_passage and (action != 'close' or active_passage['status'] not in ('entry_allowed', 'exit_allowed')):
+        raise GateControlConflict('Cổng đang xử lý một lượt xe. Hãy đợi lượt đó hoàn tất.')
+
+    conn.execute("""INSERT INTO gate_control_state (gate_device_id) VALUES (%s)
+        ON CONFLICT (gate_device_id) DO NOTHING""", (device,))
+    state = conn.execute('SELECT state FROM gate_control_state WHERE gate_device_id=%s FOR UPDATE', (device,)).fetchone()
+    if action == 'open' and state['state'] == 'open':
+        raise GateControlConflict('Barie đã mở.')
+    if action == 'close' and state['state'] == 'closed' and not active_passage:
+        return None
+
+    command_id = uuid4()
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=45)
+    mqtt_action = f'manual-{action}'
+    payload = {'command_id': str(command_id), 'expires_at': int(expires_at.timestamp())}
+    conn.execute('INSERT INTO mqtt_outbox (id, topic, payload, expires_at) VALUES (%s,%s,%s,%s)',
+                 (command_id, f'smart-parking/{device}/commands/{mqtt_action}', Jsonb(payload), expires_at))
+    conn.execute('''INSERT INTO gate_control_commands
+        (id, gate_device_id, action, status, requested_by_account_id, expires_at)
+        VALUES (%s,%s,%s,'queued',%s,%s)''', (command_id, device, mqtt_action, account_id, expires_at))
+    return command_id
+
+
+def gate_control_status(conn, device):
+    expire_gate_controls(conn, device)
+    conn.execute("""INSERT INTO gate_control_state (gate_device_id) VALUES (%s)
+        ON CONFLICT (gate_device_id) DO NOTHING""", (device,))
+    pending = conn.execute("""SELECT action, status, result, created_at, expires_at FROM gate_control_commands
+        WHERE gate_device_id=%s AND status IN ('queued','published') ORDER BY created_at DESC LIMIT 1""",
+        (device,)).fetchone()
+    state = conn.execute('SELECT state, updated_at FROM gate_control_state WHERE gate_device_id=%s',
+                         (device,)).fetchone()
+    recent = conn.execute("""SELECT action, status, result, created_at, updated_at FROM gate_control_commands
+        WHERE gate_device_id=%s ORDER BY created_at DESC LIMIT 1""", (device,)).fetchone()
+    passage = conn.execute("""SELECT status FROM parking_sessions WHERE gate_device_id=%s AND status IN
+        ('awaiting_entry_capture','awaiting_entry_review','entry_allowed','awaiting_exit_capture',
+         'awaiting_exit_review','awaiting_payment','exit_allowed') LIMIT 1""", (device,)).fetchone()
+    return {'pending': pending, 'gate_state': state['state'], 'state_updated_at': state['updated_at'],
+            'passage_active': bool(passage), 'passage_status': passage['status'] if passage else None,
+            'recent': recent}
+
+
+def gate_control_result(conn, device, data):
+    row = conn.execute('''SELECT * FROM gate_control_commands WHERE id=%s AND gate_device_id=%s FOR UPDATE''',
+                       (data['command_id'], device)).fetchone()
+    if not row:
+        return
+    result = data['result']
+    success = ((row['action'] == 'manual-open' and result == 'opened') or
+               (row['action'] == 'manual-close' and result in ('closed', 'already_closed')))
+    if row['status'] not in ('queued', 'published'):
+        if row['action'] != 'manual-open' or row['result'] != 'opened' or result != 'auto_closed':
+            return
+    status = 'completed' if success or result == 'auto_closed' else 'rejected'
+    conn.execute('UPDATE gate_control_commands SET status=%s, result=%s, updated_at=now() WHERE id=%s',
+                 (status, result, row['id']))
+    if result in ('opened',):
+        next_state = 'open'
+    elif result in ('closed', 'already_closed', 'auto_closed'):
+        next_state = 'closed'
+    else:
+        return
+    conn.execute('''INSERT INTO gate_control_state (gate_device_id, state, last_command_id, updated_at)
+        VALUES (%s,%s,%s,now()) ON CONFLICT (gate_device_id) DO UPDATE
+        SET state=EXCLUDED.state,last_command_id=EXCLUDED.last_command_id,updated_at=now()''',
+        (device, next_state, row['id']))
+
+
+def card_scan(conn, device, uid, occurred_at=None):
+    uid = uid.upper()
+    card = conn.execute('SELECT * FROM rfid_cards WHERE uid=%s', (uid,)).fetchone()
     if not card or card['status'] != 'active':
+        if not card and occurred_at is not None and RFID_UID.fullmatch(uid):
+            conn.execute("DELETE FROM rfid_enrollment_queue WHERE scanned_at <= now() - interval '10 minutes'")
+            conn.execute('''INSERT INTO rfid_enrollment_queue (uid, scanned_at) VALUES (%s, to_timestamp(%s))
+                ON CONFLICT (uid) DO UPDATE SET scanned_at=EXCLUDED.scanned_at
+                WHERE rfid_enrollment_queue.scanned_at < EXCLUDED.scanned_at''', (uid, occurred_at))
         enqueue(conn, device, 'notice', {'text': 'Invalid card', 'audio': '/card_error.mp3'})
+        return
+    if gate_control_in_progress(conn, device):
+        enqueue(conn, device, 'notice', {'text': 'Gate is under manual control', 'audio': '/warning.mp3'})
         return
     session = conn.execute("SELECT * FROM parking_sessions WHERE card_id=%s AND status NOT IN ('closed','cancelled')",
                            (card['id'],)).fetchone()
@@ -83,7 +201,7 @@ def card_scan(conn, device, uid):
         else:
             show_payment(conn, session)
         return
-    free = conn.execute("SELECT 1 FROM parking_slots WHERE occupied=false AND updated_at > now() - interval '2 minutes' LIMIT 1").fetchone()
+    free = conn.execute("SELECT 1 FROM active_parking_slots WHERE occupied=false LIMIT 1").fetchone()
     if not free:
         enqueue(conn, device, 'notice', {'text': 'No known free slot', 'audio': '/full.mp3'})
         return
@@ -130,17 +248,21 @@ def capture_result(conn, capture, plate, accepted):
         show_payment(conn, session)
 
 
-def confirm_payment(conn, order_code, transaction_id, amount):
-    payment = conn.execute('SELECT * FROM payments WHERE order_code=%s', (order_code,)).fetchone()
-    if not payment or payment['amount_vnd'] != amount:
+def confirm_manual_payment(conn, session_id, order_code, account_id):
+    payment = conn.execute('''SELECT p.*, p.created_at > now() - %s * interval '1 second' AS within_timeout
+        FROM payments p WHERE p.session_id=%s AND p.order_code=%s''',
+        (config.PAYMENT_TIMEOUT_SECONDS, session_id, order_code)).fetchone()
+    if not payment:
         return False
     if payment['status'] == 'paid':
-        return payment['provider_txn_id'] == transaction_id
-    session = conn.execute('SELECT * FROM parking_sessions WHERE id=%s', (payment['session_id'],)).fetchone()
-    if payment['status'] != 'pending' or session['status'] != 'awaiting_payment':
+        return True
+    if payment['status'] != 'pending' or not payment['within_timeout']:
         return False
-    conn.execute("UPDATE payments SET status='paid', paid_at=now(), provider_txn_id=%s WHERE id=%s",
-                 (transaction_id, payment['id']))
+    session = conn.execute('SELECT * FROM parking_sessions WHERE id=%s', (session_id,)).fetchone()
+    if session['status'] != 'awaiting_payment':
+        return False
+    conn.execute("UPDATE payments SET status='paid', paid_at=now(), confirmed_by_account_id=%s WHERE id=%s",
+                 (account_id, payment['id']))
     gate_allowed(conn, session, 'exit')
     return True
 

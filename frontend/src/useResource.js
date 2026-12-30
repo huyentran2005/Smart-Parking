@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 
-export function usePolling(load, revision = 0) {
+export function useResource(load, revision = 0, interval = 0) {
   const [data, setData] = useState(null)
   const [error, setError] = useState('')
 
@@ -10,8 +10,8 @@ export function usePolling(load, revision = 0) {
     let timer
 
     async function refresh() {
-      if (document.hidden) {
-        timer = setTimeout(refresh, 5000)
+      if (interval && document.hidden) {
+        timer = setTimeout(refresh, interval)
         return
       }
       try {
@@ -23,15 +23,15 @@ export function usePolling(load, revision = 0) {
       } catch (error) {
         if (!controller.signal.aborted) setError(error.message)
       } finally {
-        if (!controller.signal.aborted) {
-          timer = setTimeout(refresh, 5000)
+        if (!controller.signal.aborted && interval) {
+          timer = setTimeout(refresh, interval)
         }
       }
     }
 
     void refresh()
     return () => { controller.abort(); clearTimeout(timer) }
-  }, [load, revision])
+  }, [load, revision, interval])
 
   return { data, error }
 }

@@ -1,10 +1,10 @@
 import { useCallback, useState } from 'react'
-import { apiRequest, formatTime, sessionStatuses } from './api.js'
-import { usePolling } from './usePolling.js'
+import { apiRequest, formatTime, paymentStatuses, sessionStatuses } from './api.js'
+import { useResource } from './useResource.js'
 
 const pageSize = 25
 
-export default function History({ active, token, onDetail }) {
+export default function History({ active, token, onDetail, liveRevision }) {
   const [offset, setOffset] = useState(0)
   const [filter, setFilter] = useState({ plate: '', uid: '' })
   const [revision, setRevision] = useState(0)
@@ -14,7 +14,7 @@ export default function History({ active, token, onDetail }) {
     if (filter.uid) query.set('uid', filter.uid)
     return apiRequest(token, `/parking/sessions?${query}`, { signal })
   }, [token, offset, filter])
-  const { data: rows, error } = usePolling(active ? load : null, revision)
+  const { data: rows, error } = useResource(active ? load : null, revision + liveRevision)
 
   function applyFilter(event) {
     event.preventDefault()
@@ -31,14 +31,17 @@ export default function History({ active, token, onDetail }) {
     </form>
     {error && <p role="alert">{error}</p>}
     <div className="table-wrap"><table>
-      <thead><tr><th>Biển số</th><th>UID</th><th>Ô</th><th>Giờ vào</th><th>Giờ ra</th><th>Trạng thái</th><th></th></tr></thead>
+      <thead><tr><th>Biển số</th><th>UID</th><th>Ô</th><th>Giờ vào</th><th>Giờ ra</th><th>Trạng thái</th><th>Thanh toán</th><th></th></tr></thead>
       <tbody id="sessions">
         {rows?.map(row => <tr key={row.id}>
           <td>{row.license_plate || '—'}</td><td>{row.card_uid || '—'}</td><td>{row.slot_code || '—'}</td>
           <td>{formatTime(row.entered_at)}</td><td>{formatTime(row.exited_at)}</td><td>{sessionStatuses[row.status] || row.status}</td>
-          <td><button type="button" onClick={() => onDetail(row.id)}>Chi tiết</button></td>
+          <td>{paymentStatuses[row.payment_status] || '—'}</td>
+          <td><button type="button" onClick={() => onDetail(row.id)}>
+            {row.status === 'awaiting_payment' && row.payment_status === 'pending' ? 'Xem QR' : 'Chi tiết'}
+          </button></td>
         </tr>)}
-        {!rows?.length && <tr><td colSpan={7} className="muted">{rows ? 'Không có lượt gửi xe ở trang này.' : 'Đang tải lượt gửi xe…'}</td></tr>}
+        {!rows?.length && <tr><td colSpan={8} className="muted">{rows ? 'Không có lượt gửi xe ở trang này.' : 'Đang tải lượt gửi xe…'}</td></tr>}
       </tbody>
     </table></div>
     <div className="actions">

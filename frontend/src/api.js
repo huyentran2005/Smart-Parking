@@ -1,5 +1,6 @@
 export async function apiRequest(token, path, { method = 'GET', body, signal, image = false } = {}) {
-  const headers = { Authorization: `Bearer ${token}` }
+  const headers = {}
+  if (token) headers.Authorization = `Bearer ${token}`
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   const response = await fetch(`/api/v1${path}`, {
     method, headers, signal, body: body === undefined ? undefined : JSON.stringify(body),
@@ -13,6 +14,10 @@ export async function apiRequest(token, path, { method = 'GET', body, signal, im
 
 export function formatTime(value) {
   return value ? new Date(value).toLocaleString('vi-VN') : '—'
+}
+
+export const paymentStatuses = {
+  pending: 'Chờ thanh toán', paid: 'Đã thanh toán', expired: 'Hết hạn', failed: 'Thất bại',
 }
 
 export const sessionStatuses = {
