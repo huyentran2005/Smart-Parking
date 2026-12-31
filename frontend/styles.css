@@ -104,6 +104,7 @@ input::placeholder { color: #a0ada5; }
 button { background: var(--green); color: #fff; cursor: pointer; border-color: var(--green); font-weight: 650; transition: transform .15s ease, background .15s ease, box-shadow .15s ease; }
 button:hover:not(:disabled) { background: #105b42; box-shadow: 0 5px 13px #16735420; transform: translateY(-1px); }
 button.secondary, #previous, #next { background: #fff; color: var(--green-dark); border-color: #d5e1d8; }
+button.secondary:hover:not(:disabled), #previous:hover:not(:disabled), #next:hover:not(:disabled) { background: #eef5f0; color: var(--green-dark); border-color: #b7ccbf; }
 button:disabled { opacity: .48; cursor: default; }
 button:focus-visible, input:focus-visible, select:focus-visible, [role='tabpanel']:focus-visible { outline: 3px solid #62b18d; outline-offset: 2px; }
 #new-card, #edit { align-items: end; }
@@ -139,6 +140,8 @@ li { display: flex; gap: .8rem; align-items: center; padding: .65rem 0; border-b
 .capture-image img { display: block; width: 100%; height: clamp(12rem, 28vw, 20rem); object-fit: contain; }
 .capture-image .photo-empty { width: 100%; border: 0; border-radius: 0; }
 .capture-image [role="alert"] { padding: 1rem; color: #fff; }
+.capture-controls { display: flex; flex-wrap: wrap; gap: .6rem; padding: .75rem .95rem; background: #f8fbf9; border-bottom: 1px solid var(--line); }
+.capture-controls button { flex: 1 1 130px; }
 .capture-body { padding: .95rem; }
 .capture-topline { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .45rem; margin-bottom: .8rem; }
 .capture-status, .capture-match { display: inline-block; padding: .22rem .55rem; border-radius: 999px; background: #edf2ef; color: #435b4f; font-size: .74rem; font-weight: 700; }
