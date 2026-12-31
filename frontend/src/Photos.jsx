@@ -78,7 +78,7 @@ function CaptureImage({ token, capture, direction }) {
   return <img src={imageUrl} alt={`Ảnh biển số lúc xe ${direction}`} />
 }
 
-function CaptureCard({ token, capture, direction, entryPlate, mutate, busy, canRetry, camUrl, onCapture }) {
+function CaptureCard({ token, capture, direction, entryPlate, mutate, busy, canRetry, onCapture }) {
   const prediction = plateKey(capture.ocr_plate)
   const reference = plateKey(entryPlate)
   const matches = prediction && reference ? prediction === reference : null
@@ -97,10 +97,8 @@ function CaptureCard({ token, capture, direction, entryPlate, mutate, busy, canR
     }
   }, [capture.id, capture.object_key, canRetry, capturing])
 
-  const streamBase = camUrl.trim().replace(/\/+$/, '')
-
   useEffect(() => {
-    if (!liveMode || capturing || !streamBase) return
+    if (!liveMode || capturing) return
     let active = true
     let timer
     let currentUrl = ''
@@ -109,27 +107,27 @@ function CaptureCard({ token, capture, direction, entryPlate, mutate, busy, canR
     async function nextFrame() {
       if (!active) return
       controller = new AbortController()
-      const timeout = setTimeout(() => controller.abort(), 2500)
       try {
-        const res = await fetch(`${streamBase}/snapshot?t=${Date.now()}`, {
+        const res = await fetch('/api/v1/camera/frame', {
           cache: 'no-store',
+          headers: { Authorization: `Bearer ${token}` },
           signal: controller.signal,
         })
-        if (!res.ok) throw new Error(await res.text() || 'Camera đang bận')
-        const blob = await res.blob()
-        if (!active) return
-        const url = URL.createObjectURL(blob)
-        if (currentUrl) URL.revokeObjectURL(currentUrl)
-        currentUrl = url
-        setLiveUrl(url)
-        setCamError('')
+        if (res.status === 200) {
+          const blob = await res.blob()
+          if (!active) return
+          const url = URL.createObjectURL(blob)
+          if (currentUrl) URL.revokeObjectURL(currentUrl)
+          currentUrl = url
+          setLiveUrl(url)
+          setCamError('')
+        }
       } catch (err) {
         if (active && err.name !== 'AbortError') {
-          setCamError('Đang chờ kết nối ESP32-CAM...')
+          setCamError('Đang chờ tín hiệu từ ESP32-CAM...')
         }
       } finally {
-        clearTimeout(timeout)
-        if (active) timer = setTimeout(nextFrame, 80)
+        if (active) timer = setTimeout(nextFrame, 160)
       }
     }
     nextFrame()
@@ -139,7 +137,7 @@ function CaptureCard({ token, capture, direction, entryPlate, mutate, busy, canR
       if (controller) controller.abort()
       if (currentUrl) URL.revokeObjectURL(currentUrl)
     }
-  }, [liveMode, capturing, streamBase])
+  }, [liveMode, capturing, token])
 
   function startRetake() {
     setCamError('')
@@ -170,7 +168,7 @@ function CaptureCard({ token, capture, direction, entryPlate, mutate, busy, canR
         : showLive
           ? (liveUrl
             ? <img src={liveUrl} alt={`Xem trực tiếp camera xe ${direction}`} />
-            : <div className="photo-empty">{streamBase ? 'Đang kết nối luồng camera…' : 'Đang chờ địa chỉ ESP32-CAM…'}</div>)
+            : <div className="photo-empty">Đang kết nối luồng trực tiếp từ ESP32-CAM…</div>)
           : capture.object_key
             ? <CaptureImage token={token} capture={capture} direction={direction} />
             : <div className="photo-empty">Chưa có ảnh</div>}
@@ -213,7 +211,7 @@ function CaptureCard({ token, capture, direction, entryPlate, mutate, busy, canR
   </article>
 }
 
-function CaptureColumn({ side, token, session, captures, mutate, busy, camUrl, onCapture }) {
+function CaptureColumn({ side, token, session, captures, mutate, busy, onCapture }) {
   const entry = side === 'entry'
   const direction = entry ? 'vào' : 'ra'
   const latestCapture = captures.find(capture => capture.direction === side)
@@ -229,7 +227,7 @@ function CaptureColumn({ side, token, session, captures, mutate, busy, camUrl, o
       {latestCapture
         ? <CaptureCard key={`${session?.id}-${side}`} token={token} capture={latestCapture}
             direction={direction} entryPlate={entry ? null : session?.license_plate}
-            mutate={mutate} busy={busy} canRetry={canRetry} camUrl={camUrl} onCapture={onCapture} />
+            mutate={mutate} busy={busy} canRetry={canRetry} onCapture={onCapture} />
         : <div className="photo-empty">Chưa có ảnh xe {direction}</div>}
     </div>
   </section>
@@ -239,26 +237,6 @@ export default function Photos({ token, selected, onSelect, live, slots }) {
   const [revision, setRevision] = useState(0)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
-  const [camUrl, setCamUrl] = useState(() => localStorage.getItem('sp_cam_url') || '')
-
-  useEffect(() => {
-    let active = true
-    let timer
-    const controller = new AbortController()
-    async function loadPreview() {
-      try {
-        const data = await apiRequest(token, '/camera/preview', { signal: controller.signal })
-        if (active && data?.url) {
-          setCamUrl(data.url)
-          localStorage.setItem('sp_cam_url', data.url)
-          return
-        }
-      } catch {}
-      if (active) timer = setTimeout(loadPreview, 5000)
-    }
-    loadPreview()
-    return () => { active = false; clearTimeout(timer); controller.abort() }
-  }, [token])
   const loadList = useCallback(signal => apiRequest(token, '/parking/sessions?limit=25', { signal }), [token])
   const listRevision = revision + live.sync + live.sessions
   const { data: rows, error: listError } = useResource(loadList, listRevision)
@@ -304,21 +282,14 @@ export default function Photos({ token, selected, onSelect, live, slots }) {
     <GateControl token={token} />
     <div className="panel photo-toolbar">
       <div className="section-title"><h2>Ảnh vào/ra</h2><button type="button" className="secondary" onClick={() => setRevision(value => value + 1)}>Làm mới</button></div>
-      <div className="actions">
-        <label htmlFor="photo-session">Lượt gửi xe
-          <select id="photo-session" value={id ?? ''} disabled={!id} onChange={event => { setMessage(''); onSelect(Number(event.target.value)) }}>
-            {!id && <option value="">Chưa có lượt gửi xe</option>}
-            {id && !rows?.some(row => row.id === id) && <option value={id}>Lượt gửi #{id}</option>}
-            {rows?.map(row => <option key={row.id} value={row.id}>
-              #{row.id} · {row.license_plate || row.card_uid} · {sessionStatuses[row.status] || row.status}
-            </option>)}
-          </select>
-        </label>
-        <label>Địa chỉ ESP32-CAM
-          <input value={camUrl} placeholder="http://192.168.1.x:8081"
-            onChange={e => { setCamUrl(e.target.value); localStorage.setItem('sp_cam_url', e.target.value.trim()) }} />
-        </label>
-      </div>
+      <label htmlFor="photo-session">Lượt gửi xe</label>
+      <select id="photo-session" value={id ?? ''} disabled={!id} onChange={event => { setMessage(''); onSelect(Number(event.target.value)) }}>
+        {!id && <option value="">Chưa có lượt gửi xe</option>}
+        {id && !rows?.some(row => row.id === id) && <option value={id}>Lượt gửi #{id}</option>}
+        {rows?.map(row => <option key={row.id} value={row.id}>
+          #{row.id} · {row.license_plate || row.card_uid} · {sessionStatuses[row.status] || row.status}
+        </option>)}
+      </select>
       {(message || listError || detailError) && <p id="detail-error" role="alert">{message || listError || detailError}</p>}
     </div>
     {id && !session && !detailError && <p role="status">Đang tải lượt gửi xe…</p>}
@@ -347,7 +318,7 @@ export default function Photos({ token, selected, onSelect, live, slots }) {
     </section>}
     {(!id || session) && <div className="capture-grid">
       {['entry', 'exit'].map(side => <CaptureColumn key={side} side={side} token={token} session={session}
-        captures={captures} mutate={mutate} busy={busy} camUrl={camUrl}
+        captures={captures} mutate={mutate} busy={busy}
         onCapture={() => mutate(`/parking/sessions/${id}/captures/retry`, 'POST')} />)}
     </div>}
   </>
