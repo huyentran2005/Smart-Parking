@@ -16,6 +16,9 @@ CHUNK_SIZE = 8192
 MAX_IMAGE_SIZE = 2_000_000
 SIGNATURE_SIZE = 32
 preview_url = ''
+latest_preview_jpeg = b''
+latest_preview_at = 0.0
+preview_requested_until = 0.0
 
 
 def save_chunk(payload):

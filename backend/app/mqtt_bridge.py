@@ -57,6 +57,7 @@ class MqttBridge:
             if config.CAMERA_ENABLED and config.CAMERA_TOKEN:
                 client.subscribe(f'smart-parking/{config.CAMERA_ID}/events/image-chunk', qos=1)
                 client.subscribe(f'smart-parking/{config.CAMERA_ID}/events/preview-url', qos=1)
+                client.subscribe(f'smart-parking/{config.CAMERA_ID}/events/preview-frame', qos=0)
 
     def on_message(self, client, userdata, message):
         while not self.stop_requested.is_set():
@@ -84,6 +85,11 @@ class MqttBridge:
             url = json.loads(message.payload).get('url', '')
             if isinstance(url, str) and url.startswith(('http://', 'https://')) and len(url) <= 128:
                 camera_upload.preview_url = url.rstrip('/')
+            return
+        if device == config.CAMERA_ID and event == 'preview-frame' and config.CAMERA_ENABLED:
+            if 0 < len(message.payload) <= 65536:
+                camera_upload.latest_preview_jpeg = bytes(message.payload)
+                camera_upload.latest_preview_at = time()
             return
         if device != config.GATE_DEVICE_ID or len(message.payload) > 4096:
             raise ValueError('Unexpected MQTT envelope')
@@ -137,6 +143,7 @@ class MqttBridge:
 
     def send_commands(self):
         last_expiry_check = 0
+        last_preview_ping = 0
         while not self.stop_requested.wait(0.25):
             if time() - last_expiry_check >= 5:
                 try:
@@ -148,6 +155,10 @@ class MqttBridge:
                     self.stop_requested.wait(2)
             if not self.client.is_connected():
                 continue
+            if (config.CAMERA_ENABLED and time() < camera_upload.preview_requested_until
+                    and time() - last_preview_ping >= 3):
+                self.client.publish(f'smart-parking/{config.CAMERA_ID}/commands/preview', '{}', qos=0, retain=False)
+                last_preview_ping = time()
             try:
                 with transaction() as conn:
                     item = conn.execute('''SELECT id, topic, payload FROM mqtt_outbox

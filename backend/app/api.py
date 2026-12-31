@@ -117,6 +117,19 @@ def camera_preview():
     return {'url': camera_upload.preview_url}
 
 
+@dashboard.get('/camera/frame')
+def camera_frame():
+    from time import time
+    from . import camera_upload
+
+    now = time()
+    camera_upload.preview_requested_until = now + 6
+    if camera_upload.latest_preview_jpeg and now - camera_upload.latest_preview_at < 5:
+        return Response(camera_upload.latest_preview_jpeg, media_type='image/jpeg',
+                        headers={'Cache-Control': 'private, no-store'})
+    return Response(status_code=204, headers={'Cache-Control': 'private, no-store'})
+
+
 @dashboard.get('/parking/state')
 def parking_state():
     rows = slots()

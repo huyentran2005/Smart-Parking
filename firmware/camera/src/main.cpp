@@ -30,6 +30,9 @@ static bool transportReady = false;
 static httpd_handle_t previewServer = nullptr;
 static SemaphoreHandle_t cameraMutex = nullptr;
 static volatile bool captureActive = false;
+static unsigned long previewUntil = 0;
+static unsigned long lastPreviewFrame = 0;
+static framesize_t currentFrameSize = FRAMESIZE_VGA;
 static String announcedAddress;
 static uint32_t announcedGeneration = 0;
 static unsigned long lastPreviewAnnounce = 0;
@@ -182,7 +185,19 @@ static bool initializeCamera() {
   return result == ESP_OK;
 }
 
+static void setFrameSize(framesize_t size) {
+  if (currentFrameSize == size) return;
+  if (sensor_t* sensor = esp_camera_sensor_get()) {
+    sensor->set_framesize(sensor, size);
+    currentFrameSize = size;
+  }
+}
+
 static void receive(String& topic, String& payload) {
+  if (topic.endsWith("/preview")) {
+    previewUntil = millis() + 8000;
+    return;
+  }
   if (!topic.endsWith("/capture") || !captureId.isEmpty()) return;
   StaticJsonDocument<384> doc;
   if (deserializeJson(doc, payload)) return;
@@ -225,6 +240,7 @@ static void uploadChunk() {
       lastAttempt = millis();
       return;
     }
+    setFrameSize(psramFound() ? FRAMESIZE_VGA : FRAMESIZE_CIF);
     uploadImage = freshFrame();
     xSemaphoreGive(cameraMutex);
     if (!uploadImage) {
@@ -305,6 +321,22 @@ void loop() {
   }
   if (!captureId.isEmpty() && time(nullptr) >= captureExpiry) {
     finishUpload();
+  }
+  if (cameraReady && !captureActive && captureId.isEmpty() && transport.connected() &&
+      previewUntil && static_cast<long>(previewUntil - millis()) > 0 &&
+      millis() - lastPreviewFrame >= 160) {
+    lastPreviewFrame = millis();
+    if (cameraMutex && xSemaphoreTake(cameraMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      setFrameSize(FRAMESIZE_QVGA);
+      camera_fb_t* fb = esp_camera_fb_get();
+      if (fb) {
+        if (fb->len > 0 && fb->len <= imageChunkSize) {
+          transport.send("preview-frame", fb->buf, fb->len);
+        }
+        esp_camera_fb_return(fb);
+      }
+      xSemaphoreGive(cameraMutex);
+    }
   } else if (cameraReady && !captureId.isEmpty() && transport.connected() && millis() - lastAttempt >= 800) {
     uploadChunk();
   }
