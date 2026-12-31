@@ -110,6 +110,13 @@ def slots():
         return conn.execute('SELECT * FROM active_parking_slots ORDER BY sensor_channel').fetchall()
 
 
+@dashboard.get('/camera/preview')
+def camera_preview():
+    from . import camera_upload
+
+    return {'url': camera_upload.preview_url}
+
+
 @dashboard.get('/parking/state')
 def parking_state():
     rows = slots()
@@ -311,9 +318,9 @@ def retry_capture(session_id: int):
                                                      'awaiting_exit_capture', 'awaiting_exit_review'):
             raise HTTPException(409, 'Session is not waiting for a capture')
         direction = session['status'].split('_')[1]
-        conn.execute("UPDATE plate_captures SET status='failed' WHERE session_id=%s AND direction=%s AND status IN ('pending','needs_review')",
+        conn.execute("DELETE FROM plate_captures WHERE session_id=%s AND direction=%s AND status IN ('pending','needs_review','failed')",
                      (session_id, direction))
-        workflow.request_capture(conn, session, direction)
+        workflow.request_capture(conn, session, direction, notify_gate=False)
     return {'queued': True}
 
 

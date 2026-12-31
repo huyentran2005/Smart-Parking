@@ -15,6 +15,7 @@ HEADER = Struct('!36s8sII')
 CHUNK_SIZE = 8192
 MAX_IMAGE_SIZE = 2_000_000
 SIGNATURE_SIZE = 32
+preview_url = ''
 
 
 def save_chunk(payload):

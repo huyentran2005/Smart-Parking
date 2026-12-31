@@ -56,6 +56,7 @@ class MqttBridge:
             client.subscribe(f'smart-parking/{config.GATE_DEVICE_ID}/events/+', qos=1)
             if config.CAMERA_ENABLED and config.CAMERA_TOKEN:
                 client.subscribe(f'smart-parking/{config.CAMERA_ID}/events/image-chunk', qos=1)
+                client.subscribe(f'smart-parking/{config.CAMERA_ID}/events/preview-url', qos=1)
 
     def on_message(self, client, userdata, message):
         while not self.stop_requested.is_set():
@@ -79,6 +80,11 @@ class MqttBridge:
         if device == config.CAMERA_ID and event == 'image-chunk' and config.CAMERA_ENABLED:
             camera_upload.save_chunk(message.payload)
             return
+        if device == config.CAMERA_ID and event == 'preview-url' and config.CAMERA_ENABLED:
+            url = json.loads(message.payload).get('url', '')
+            if isinstance(url, str) and url.startswith(('http://', 'https://')) and len(url) <= 128:
+                camera_upload.preview_url = url.rstrip('/')
+            return
         if device != config.GATE_DEVICE_ID or len(message.payload) > 4096:
             raise ValueError('Unexpected MQTT envelope')
         data = json.loads(message.payload)
@@ -94,6 +100,8 @@ class MqttBridge:
         if event in ('vehicle-passed', 'gate-timeout') and (
             type(data['session_id']) is not int or data['direction'] not in ('entry', 'exit')
             or not isinstance(data['command_id'], str)
+            or ('sensor_channel' in data and (type(data['sensor_channel']) is not int
+                                              or not 1 <= data['sensor_channel'] <= 4))
         ):
             raise ValueError('Invalid passage event')
         if event == 'gate-control-result' and (

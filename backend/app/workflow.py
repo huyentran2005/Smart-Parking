@@ -32,16 +32,18 @@ def gate_allowed(conn, session, direction):
                  (f'{direction}_allowed', command, session['id']))
 
 
-def request_capture(conn, session, direction):
+def request_capture(conn, session, direction, notify_gate=True, trigger_camera=True):
     capture_id = uuid4()
     conn.execute('INSERT INTO plate_captures (id, session_id, direction, camera_id) VALUES (%s, %s, %s, %s)',
                  (capture_id, session['id'], direction, config.CAMERA_ID))
     conn.execute('UPDATE parking_sessions SET status=%s WHERE id=%s', (f'awaiting_{direction}_capture', session['id']))
-    enqueue(conn, config.CAMERA_ID, 'capture', {
-        'capture_id': str(capture_id), 'session_id': session['id'], 'direction': direction,
-    })
-    enqueue(conn, session['gate_device_id'], 'notice',
-            {'text': 'Card accepted; checking plate', 'audio': '/card_success.mp3'})
+    if trigger_camera:
+        enqueue(conn, config.CAMERA_ID, 'capture', {
+            'capture_id': str(capture_id), 'session_id': session['id'], 'direction': direction,
+        })
+    if notify_gate:
+        enqueue(conn, session['gate_device_id'], 'notice',
+                {'text': 'Card accepted; checking plate', 'audio': '/card_success.mp3'})
 
 
 def payment_recipient(payment):
@@ -197,7 +199,7 @@ def card_scan(conn, device, uid, occurred_at=None):
         session = conn.execute('UPDATE parking_sessions SET gate_device_id=%s WHERE id=%s RETURNING *',
                                (device, session['id'])).fetchone()
         if config.CAMERA_ENABLED:
-            request_capture(conn, session, 'exit')
+            request_capture(conn, session, 'exit', trigger_camera=False)
         else:
             show_payment(conn, session)
         return
@@ -208,7 +210,7 @@ def card_scan(conn, device, uid, occurred_at=None):
     session = conn.execute("""INSERT INTO parking_sessions (card_id,gate_device_id,status)
         VALUES (%s,%s,'entry_allowed') RETURNING *""", (card['id'], device)).fetchone()
     if config.CAMERA_ENABLED:
-        request_capture(conn, session, 'entry')
+        request_capture(conn, session, 'entry', trigger_camera=False)
     else:
         gate_allowed(conn, session, 'entry')
 
@@ -223,7 +225,19 @@ def gate_result(conn, device, event, data):
         return
     if event == 'vehicle-passed':
         if direction == 'entry':
-            conn.execute("UPDATE parking_sessions SET status='in_parking', entered_at=now() WHERE id=%s", (session['id'],))
+            slot_id = None
+            channel = data.get('sensor_channel')
+            if isinstance(channel, int) and 1 <= channel <= 4:
+                slot = conn.execute('''SELECT sl.id FROM active_parking_slots sl
+                    WHERE sl.sensor_channel=%s AND NOT EXISTS (
+                        SELECT 1 FROM parking_sessions s
+                        WHERE s.slot_id=sl.id AND s.status NOT IN ('closed','cancelled') AND s.id<>%s
+                    )''', (channel, session['id'])).fetchone()
+                if slot:
+                    slot_id = slot['id']
+            conn.execute('''UPDATE parking_sessions
+                SET status='in_parking', entered_at=now(), slot_id=COALESCE(slot_id, %s)
+                WHERE id=%s''', (slot_id, session['id']))
         else:
             conn.execute("UPDATE parking_sessions SET status='closed', exited_at=now() WHERE id=%s", (session['id'],))
     else:
