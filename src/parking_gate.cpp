@@ -45,6 +45,7 @@ SlotReading slotReadings[4];
 bool entrySlotOccupiedAtOpen[4];
 unsigned long entrySlotCandidateSince[4];
 int entrySlotChannel = 0;
+int entryOccupiedCountAtOpen = 0;
 int availableShown = -1;
 long sessionId = 0;
 int64_t commandExpiry = 0;
@@ -64,27 +65,39 @@ bool setupScreenShown = false;
 unsigned long lastPromptAt = 0;
 unsigned long paymentShownAt = 0;
 long paymentSessionId = 0;
+String noticeText;
+unsigned long noticeUntil = 0;
+bool noticeShown = false;
 
 String nextEventId() { return bootId + '-' + String(++eventCounter); }
 
 void snapshotEntrySlots() {
   entrySlotChannel = 0;
+  entryOccupiedCountAtOpen = 0;
   for (int index = 0; index < 4; ++index) {
     entrySlotOccupiedAtOpen[index] = infrared_detect(index + 1);
+    if (entrySlotOccupiedAtOpen[index]) ++entryOccupiedCountAtOpen;
     entrySlotCandidateSince[index] = 0;
   }
 }
 
 int detectNewEntrySlot() {
   if (entrySlotChannel) return entrySlotChannel;
+  int currentOccupied = 0;
+  bool current[4];
   for (int index = 0; index < 4; ++index) {
-    const bool occupied = infrared_detect(index + 1);
-    if (!occupied) {
-      entrySlotOccupiedAtOpen[index] = false;
+    current[index] = infrared_detect(index + 1);
+    if (current[index]) ++currentOccupied;
+  }
+  if (currentOccupied <= entryOccupiedCountAtOpen) {
+    for (int index = 0; index < 4; ++index) entrySlotCandidateSince[index] = 0;
+    return 0;
+  }
+  for (int index = 0; index < 4; ++index) {
+    if (entrySlotOccupiedAtOpen[index] || !current[index]) {
       entrySlotCandidateSince[index] = 0;
       continue;
     }
-    if (entrySlotOccupiedAtOpen[index]) continue;
     if (!entrySlotCandidateSince[index]) entrySlotCandidateSince[index] = millis();
     else if (millis() - entrySlotCandidateSince[index] >= 400) {
       entrySlotChannel = index + 1;
@@ -112,6 +125,8 @@ void receive(String& topic, String& payload) {
     receivedPayload = payload;
   }
 }
+
+void reportPassage(const char* event);
 
 void acceptCommand() {
   if (receivedTopic.isEmpty()) return;
@@ -213,9 +228,15 @@ void acceptCommand() {
     occupiedSince = 0;
     Serial.println("[Gate] Closed manually; lane reported clear");
   } else if (topic.endsWith("/notice")) {
-    Serial.printf("[Parking] %s\n", doc["text"] | "");
+    const char* text = doc["text"] | "";
+    Serial.printf("[Parking] %s\n", text);
     const char* sound = doc["audio"] | "";
     if (sound[0]) audio_enqueue(sound, String(sound) == "/warning.mp3");
+    if (oledAvailable && text[0] && !paymentDisplayed) {
+      noticeText = String("THONG BAO\n\n") + text;
+      noticeUntil = millis() + 2500;
+      noticeShown = false;
+    }
   }
 }
 
@@ -225,6 +246,9 @@ void reportPassage(const char* event) {
   doc["session_id"] = sessionId;
   doc["direction"] = direction;
   doc["command_id"] = commandId;
+  if (direction == "entry" && entrySlotChannel >= 1 && entrySlotChannel <= 4) {
+    doc["sensor_channel"] = entrySlotChannel;
+  }
   passageEvent = event;
   passagePayload = "";
   serializeJson(doc, passagePayload);
@@ -292,7 +316,11 @@ void updateBarrier() {
   barrierOpen = false;
   if (!manualPassage) {
     reportPassage(vehicleSeen ? "vehicle-passed" : "gate-timeout");
-    audio_enqueue(vehicleSeen ? (direction == "entry" ? "/park_success.mp3" : "/exit.mp3") : "/warning.mp3");
+    if (!vehicleSeen) {
+      audio_enqueue("/warning.mp3");
+    } else if (direction == "entry") {
+      audio_enqueue("/park_success.mp3");
+    }
   } else {
     reportGateControlResult(manualGateCommandId, "auto_closed");
   }
@@ -308,7 +336,16 @@ void updateApproach() {
   if (distance <= 0) return;
   const bool present = distance < CAR_DISTANCE;
   if (present && !approachSeen && (!lastPromptAt || millis() - lastPromptAt >= 15000)) {
-    audio_enqueue("/scan_card.mp3");
+    if (infrared_count_available() == 0) {
+      audio_enqueue("/full.mp3");
+      if (oledAvailable) {
+        noticeText = "THONG BAO\n\nBai do xe da day!";
+        noticeUntil = millis() + 2500;
+        noticeShown = false;
+      }
+    } else {
+      audio_enqueue("/scan_card.mp3");
+    }
     lastPromptAt = millis();
   }
   approachSeen = present;
@@ -421,12 +458,28 @@ void parking_gate_update() {
     }
   }
   if (oledAvailable && !paymentDisplayed) {
-    const int available = infrared_count_available();
-    if (available != availableShown) {
-      availableShown = available;
-      oled_clear();
-      print_slot(4, available);
-      oled_show();
+    if (noticeUntil && millis() < noticeUntil) {
+      if (!noticeShown) {
+        oled_clear();
+        oled_print_sensor_test(noticeText);
+        oled_show();
+        noticeShown = true;
+      }
+    } else {
+      if (noticeShown) {
+        noticeShown = false;
+        noticeUntil = 0;
+        availableShown = -1;
+      }
+      if (!barrierOpen && !waitingForAudio) {
+        const int available = infrared_count_available();
+        if (available != availableShown) {
+          availableShown = available;
+          oled_clear();
+          print_slot(4, available);
+          oled_show();
+        }
+      }
     }
   }
 }

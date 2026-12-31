@@ -72,6 +72,7 @@ bool audio_play(const char* filename){
 }
 
 bool audio_enqueue(const char* filename, bool urgent){
+    if (filename && strcmp(filename, "/warning.mp3") == 0) return false;
     if (!output || !filename || !LittleFS.exists(filename)) return false;
     if (lastQueued == filename && millis() - lastQueuedAt < 2000) return true;
     if (urgent) {
